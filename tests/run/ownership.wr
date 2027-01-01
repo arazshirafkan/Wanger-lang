@@ -1,0 +1,116 @@
+struct Person:
+    name: str
+    tags: List[str]
+
+    def describe(self) -> str:
+        return f"{self.name}: {len(self.tags)}"
+
+    def add(mut self, tag: str):
+        self.tags.append(tag.clone())
+
+    def into_name(own self) -> str:
+        return self.name.clone()
+
+struct Tree:
+    value: int
+    kids: List[Tree]
+
+    def sum(self) -> int:
+        t = self.value
+        for k in self.kids:
+            t += k.sum()
+        return t
+
+def build(depth: int) -> Tree:
+    if depth == 0:
+        return Tree(1, [])
+    return Tree(depth, [build(depth - 1), build(depth - 1)])
+
+def consume(own xs: List[str]) -> int:
+    return len(xs)
+
+def maybe(flag: bool, own s: str) -> str:
+    if flag:
+        return s
+    return "fallback"
+
+def grow(mut xs: List[int]):
+    for i in range(20):
+        xs.append(i)
+
+def main():
+    p = Person(name="Ada", tags=[])
+    p.add("math")
+    p.add("code")
+    print(p.describe())
+    q = p.clone()
+    q.add("x")
+    q.name += "!"
+    print(p, q)
+    print(q.into_name())
+    print(build(5).sum())
+
+    words = ["a", "b", "c" + "d"]
+    w2 = words.clone()
+    print(consume(words))
+    words = w2
+    words.append("z")
+    print(words)
+    words[1] = "replaced " + words[0]
+    last = words.pop()
+    print(last, words)
+    words.swap(0, 2)
+    print(words)
+
+    # conditional move, drop flag decides at run time
+    for i in range(2):
+        s = f"s{i}"
+        if i == 0:
+            print(maybe(True, s))
+        else:
+            print("kept", s)
+    print(maybe(False, "x" + "y"))
+
+    # reinitialise after move
+    a = "one" + "two"
+    b = a
+    a = "three" + b
+    print(a, b)
+
+    xs: List[int] = []
+    grow(mut xs)
+    print(len(xs), xs[19])
+    ys = [x * x for x in xs if x % 2 == 1]
+    print(ys)
+    grid = [[0] * 3] * 2
+    grid[1][2] = 7
+    print(grid)
+    for mut row in grid:
+        for mut c in row:
+            c += 1
+    print(grid)
+    names = [f"n{i}" for i in range(3)]
+    for mut n in names:
+        n += "!"
+    for n in names:
+        if n == "n1!": continue
+        print(n)
+    xs.clear()
+    names.clear()
+    print(xs, names, len(xs))
+    pick = "p" + "q" if len(xs) == 0 else "r" + "s"
+    print(pick)
+    while len(pick + "x") < 6:
+        pick += "-"
+        if pick == "pq--": break
+    print(pick)
+    # early return path with live temporaries
+    print(early(3), early(30))
+
+def early(n: int) -> int:
+    hold = [str(n)]
+    for i in range(10):
+        t = hold.clone()
+        if i == n:
+            return len(t[0] + "abc")
+    return len(hold)

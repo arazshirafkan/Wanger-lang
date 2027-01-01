@@ -1,0 +1,4 @@
+#! must be declared `unsafe extern def`
+extern def sin(x: float) -> float
+def main():
+    pass

@@ -1,0 +1,9 @@
+["one", "two", "", "three"] 4
+4 -1 two
+111 True 6
+True True False False
+0,1,2,3,4,
+tab	here "quoted" \ done
+True
+0
+[""] [True, False] [1.5]

@@ -1,0 +1,8 @@
+#! previous iteration of the loop
+def take(own s: str):
+    print(s)
+def main():
+    a = "x" + "y"
+    for i in range(3):
+        take(a)
+        print(i)

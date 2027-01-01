@@ -1,0 +1,7 @@
+#! cannot modify `g` while it is borrowed
+def shrink(mut g: List[List[int]]) -> int:
+    g.clear()
+    return 0
+def main():
+    g = [[1]]
+    print(g[0][shrink(mut g)])

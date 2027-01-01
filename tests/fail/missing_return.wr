@@ -1,0 +1,6 @@
+#! must return `int` on every path
+def f(x: int) -> int:
+    if x > 0:
+        return 1
+def main():
+    print(f(1))

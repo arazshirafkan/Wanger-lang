@@ -1,0 +1,7 @@
+#! data race on `g`
+def f(mut row: List[int], g: int):
+    row[0] = g
+def main():
+    g = [[0]] * 4
+    parallel for i in range(4):
+        f(mut g[i], len(g))

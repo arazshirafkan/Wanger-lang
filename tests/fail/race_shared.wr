@@ -1,0 +1,5 @@
+#! data race: iterations of `parallel for` would all modify `xs`
+def main():
+    xs: List[int] = []
+    parallel for i in range(10):
+        xs.append(i)

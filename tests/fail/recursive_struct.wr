@@ -1,0 +1,6 @@
+#! contains itself by value
+#! List[Node]
+struct Node:
+    next: Node
+def main():
+    pass

@@ -1,0 +1,6 @@
+#! data race on `xs`
+#! may touch another iteration's element
+def main():
+    xs = [0] * 10
+    parallel for i in range(9):
+        xs[i] = xs[i + 1]

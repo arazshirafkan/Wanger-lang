@@ -1,0 +1,7 @@
+#! `a` was moved
+def main():
+    a = "x" + "y"
+    if len(a) > 1:
+        b = a
+        print(b)
+    print(a)

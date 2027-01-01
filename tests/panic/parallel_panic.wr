@@ -1,0 +1,6 @@
+#! index 50 is out of bounds for length 50
+def main():
+    xs = [0] * 50
+    parallel for i in range(51):
+        xs[i] = i
+    print(len(xs))

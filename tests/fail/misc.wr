@@ -1,0 +1,28 @@
+#! the call must say so
+#! takes 1 argument, found 2
+#! missing `y`
+#! has no field `z`
+#! declared here, inside a block that has ended
+#! cannot tell the element type of this empty list
+#! negative indices are not supported
+#! does not fit in a `byte`
+struct P:
+    x: int
+    y: int
+def inc(mut n: int):
+    n += 1
+def main():
+    n = 1
+    inc(n)
+    inc(mut n, 2)
+    p = P(1)
+    q = P(1, 2)
+    print(q.z)
+    if n > 0:
+        inner = 1
+        print(inner)
+    print(inner)
+    e = []
+    b = byte(0) == 300
+    xs = [1]
+    print(xs[-1])

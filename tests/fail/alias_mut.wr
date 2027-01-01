@@ -1,0 +1,8 @@
+#! cannot read `xs` while it is being modified
+#! exclusive access starts here
+def copy(mut dst: List[int], src: List[int]):
+    for x in src:
+        dst.append(x)
+def main():
+    xs = [1, 2]
+    copy(mut xs, xs)

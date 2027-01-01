@@ -1,0 +1,18 @@
+def main():
+    s = "one,two,,three"
+    parts = s.split(",")
+    print(parts, len(parts))
+    print(s.find("two"), s.find("zzz"), s.slice(4, 7))
+    print(int(s[0]), s[3] == s[7], len("héllo"))
+    print("a" < "b", "abc" == "ab" + "c", "b" <= "a", "a" != "a")
+    out = ""
+    for i in range(5):
+        out += str(i)
+        out += ","
+    print(out)
+    print("tab\there \"quoted\" \\ done")
+    path = "/tmp/wanger_test_strings.txt"
+    write_file(path, out)
+    print(read_file(path) == out)
+    print(len(args()))
+    print("".split(","), [True, False], [1.5])

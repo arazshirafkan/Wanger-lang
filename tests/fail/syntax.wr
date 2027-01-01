@@ -1,0 +1,3 @@
+#! expected `:`, found end of line
+def main()
+    pass

@@ -1,0 +1,22 @@
+Ada: 2
+Person(name="Ada", tags=["math", "code"]) Person(name="Ada!", tags=["math", "code", "x"])
+Ada!
+89
+3
+["a", "b", "cd", "z"]
+z ["a", "replaced a", "cd"]
+["cd", "replaced a", "a"]
+s0
+kept s1
+fallback
+threeonetwo onetwo
+20 19
+[1, 9, 25, 49, 81, 121, 169, 225, 289, 361]
+[[0, 0, 0], [0, 0, 7]]
+[[1, 1, 1], [1, 1, 8]]
+n0!
+n2!
+[] [] 0
+pq
+pq--
+4 1

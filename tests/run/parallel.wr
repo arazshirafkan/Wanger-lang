@@ -1,0 +1,54 @@
+struct Acc:
+    data: List[float]
+    scale: float
+
+def work(i: int) -> int:
+    t = 0
+    for k in range(i % 100):
+        t += k
+    return t
+
+def fill(mut a: Acc):
+    k = a.scale
+    parallel for i in range(len(a.data)):
+        a.data[i] = float(i) * k
+
+def main():
+    n = 10000
+    out = [0] * n
+    total = 0
+    fsum = 0.0
+    parallel for i in range(n):
+        v = work(i)
+        out[i] = v
+        total += v
+        fsum += 0.1
+    check = 0
+    for v in out:
+        check += v
+    print(total, check, total == check)
+    # same bits regardless of thread count
+    print(fsum)
+    a = Acc([0.0] * 1000, 0.5)
+    fill(mut a)
+    print(a.data[999])
+    names = [""] * 50
+    parallel for i in range(5, 50):
+        if i % 2 == 0: continue
+        names[i] = f"item {i}"
+        names[i] += "!"
+    print(names[7], len(names[8]), len(names[4]))
+    grid = [[0] * 8] * 16
+    parallel for r in range(16):
+        for c in range(8):
+            grid[r][c] = r * c
+    print(grid[15])
+    # nested parallel loops run the inner one sequentially
+    t = 0
+    parallel for i in range(20):
+        parallel for j in range(20):
+            t += i * j
+    print(t)
+    parallel for i in range(0):
+        t += i
+    print(t)

@@ -1,0 +1,18 @@
+def main():
+    a = args()
+    n = int(a[0])
+    out = ""
+    for i in range(n):
+        out += f"{i * 7}\n"
+    write_file(a[1], out)
+    data = read_file(a[1])
+    total = 0
+    cur = 0
+    for i in range(len(data)):
+        c = int(data[i])
+        if c == 10:
+            total += cur
+            cur = 0
+        else:
+            cur = cur * 10 + c - 48
+    print(len(data), total)

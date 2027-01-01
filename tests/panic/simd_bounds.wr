@@ -1,0 +1,4 @@
+#! index 5 is out of bounds for length 5
+def main():
+    xs = [0.0] * 5
+    print(xs.load4(2).sum())

@@ -1,0 +1,9 @@
+#! cannot modify `xs` while it is borrowed
+def grow(mut xs: List[str]) -> int:
+    xs.append("x")
+    return 1
+def use(s: str, n: int):
+    print(s, n)
+def main():
+    xs = ["a"]
+    use(xs[0], grow(mut xs))

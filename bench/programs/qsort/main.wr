@@ -1,0 +1,29 @@
+def quicksort(mut xs: List[int], lo: int, hi: int):
+    if lo >= hi:
+        return
+    pivot = xs[(lo + hi) // 2]
+    i = lo
+    j = hi
+    while i <= j:
+        while xs[i] < pivot:
+            i += 1
+        while xs[j] > pivot:
+            j -= 1
+        if i <= j:
+            xs.swap(i, j)
+            i += 1
+            j -= 1
+    quicksort(mut xs, lo, j)
+    quicksort(mut xs, i, hi)
+
+def main():
+    n = int(args()[0])
+    xs: List[int] = []
+    x = 42
+    for i in range(n):
+        x = (x * 1103515245 + 12345) % 2147483648
+        xs.append(x)
+    quicksort(mut xs, 0, n - 1)
+    for i in range(1, n):
+        assert xs[i - 1] <= xs[i]
+    print(xs[0], xs[n // 2], xs[n - 1])

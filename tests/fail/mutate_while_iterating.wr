@@ -1,0 +1,5 @@
+#! cannot modify `xs` while it is borrowed
+def main():
+    xs = [1, 2]
+    for x in xs:
+        xs.append(x)

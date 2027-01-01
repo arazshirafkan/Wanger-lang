@@ -1,0 +1,6 @@
+#! cannot move `s`: it is borrowed, not owned
+#! own s
+def f(s: str) -> str:
+    return s
+def main():
+    print(f("a"))

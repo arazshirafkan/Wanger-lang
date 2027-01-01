@@ -1,0 +1,4 @@
+#! pop from an empty list
+def main():
+    xs = [1]
+    print(xs.pop(), xs.pop())

@@ -1,0 +1,15 @@
+#! expected `int`, found `str`
+#! cannot apply `/` to `int` and `int`
+#! use `//` for integer division
+#! cannot apply `+` to `int` and `float`
+#! condition must be `bool`, found `int`
+#! did you mean `count`?
+#! 5 errors found
+def main():
+    count = 1
+    count = "x"
+    print(count / 2)
+    print(count + 1.5)
+    if count:
+        pass
+    print(coutn)

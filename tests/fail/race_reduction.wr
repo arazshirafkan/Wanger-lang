@@ -1,0 +1,6 @@
+#! data race on `t`
+def main():
+    t = 0
+    parallel for i in range(9):
+        t += i
+        print(t)

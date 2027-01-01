@@ -1,0 +1,6 @@
+#! cannot move a `str` out of a list or struct
+#! use `.clone()`
+def main():
+    xs = ["a"]
+    s = xs[0]
+    print(s)

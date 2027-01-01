@@ -1,0 +1,5 @@
+#! index 5 is out of bounds for length 3
+def main():
+    xs = [1, 2, 3]
+    i = 5
+    print(xs[i])

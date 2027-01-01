@@ -1,0 +1,4 @@
+#! division by zero
+def main():
+    z = len(args())
+    print(1 // z)

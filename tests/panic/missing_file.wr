@@ -1,0 +1,3 @@
+#! cannot read "/nonexistent/x"
+def main():
+    print(read_file("/nonexistent/x"))

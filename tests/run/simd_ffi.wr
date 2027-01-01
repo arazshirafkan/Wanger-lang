@@ -1,0 +1,31 @@
+import geometry
+
+unsafe extern def cbrt(x: float) -> float
+unsafe extern def toupper(c: int) -> int
+
+def dot(a: List[float], b: List[float]) -> float:
+    acc = float4(0)
+    n = len(a) // 4 * 4
+    for i in range(0, n, 4):
+        acc += a.load4(i) * b.load4(i)
+    t = acc.sum()
+    for i in range(n, len(a)):
+        t += a[i] * b[i]
+    return t
+
+struct Wide:
+    tag: byte
+    v: float4
+
+def main():
+    a = [float(i) for i in range(10)]
+    print(dot(a, a))
+    a.store4(2, float4(1, 2, 3, 4) * 2)
+    print(a)
+    w = [Wide(byte(1), float4(1.5)), Wide(2, float4(2))]
+    w.append(Wide(3, -w[0].v))
+    print(w[2], w[1].v.sum())
+    print(cbrt(8.0), toupper(97))
+    p = geometry.Point(3.0, 4.0)
+    print(p.norm(), geometry.ORIGIN_NAME, geometry.dist(p, geometry.Point(x=0, y=0)))
+    print(p)

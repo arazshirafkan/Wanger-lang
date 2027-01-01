@@ -1,0 +1,14 @@
+const ORIGIN_NAME = "origin"
+
+struct Point:
+    x: float
+    y: float
+
+    def norm(self) -> float:
+        return sqrt(self.x * self.x + self.y * self.y)
+
+def dist(a: Point, b: Point) -> float:
+    return Point(a.x - b.x, a.y - b.y).norm()
+
+def main():
+    print("library")

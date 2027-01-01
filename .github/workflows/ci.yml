@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18 libclang-rt-18-dev
+      - run: cargo test
+        env:
+          WANGER_CLANG: clang-18
+  performance:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18
+      - run: echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - run: cargo build --release
+      # Shared runners are noisy and differ from the machine that recorded the baseline.
+      - run: python3 bench/regress.py --time-tolerance 0.5

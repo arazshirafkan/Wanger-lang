@@ -1,0 +1,5 @@
+#! cannot assign to `n`: it is a parameter
+def f(n: int):
+    n = 3
+def main():
+    f(1)

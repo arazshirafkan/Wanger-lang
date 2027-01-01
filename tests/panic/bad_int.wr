@@ -1,0 +1,3 @@
+#! not a valid int: "12x"
+def main():
+    print(int("12x"))

@@ -1,0 +1,4 @@
+#! integer overflow
+def main():
+    z = len(args()) - 1
+    print(-9223372036854775808 // z)

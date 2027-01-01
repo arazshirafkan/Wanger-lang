@@ -1,0 +1,139 @@
+//! Untyped syntax tree.
+use crate::diag::Span;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BinOp {
+    Add, Sub, Mul, Div, FloorDiv, Mod,
+    /// Wrapping (two's complement) variants: `+%`, `-%`, `*%`.
+    WAdd, WSub, WMul,
+    And, Or, Xor, Shl, Shr,
+    Eq, Ne, Lt, Le, Gt, Ge,
+}
+
+impl BinOp {
+    pub fn is_cmp(self) -> bool {
+        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+    }
+    pub fn sym(self) -> &'static str {
+        use BinOp::*;
+        match self {
+            Add => "+", Sub => "-", Mul => "*", Div => "/", FloorDiv => "//", Mod => "%",
+            WAdd => "+%", WSub => "-%", WMul => "*%",
+            And => "&", Or => "|", Xor => "^", Shl => "<<", Shr => ">>",
+            Eq => "==", Ne => "!=", Lt => "<", Le => "<=", Gt => ">", Ge => ">=",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Conv {
+    /// Default: shared, read-only access for the duration of the call.
+    Borrow,
+    /// Exclusive, writable access for the duration of the call.
+    Mut,
+    /// Ownership is transferred to the callee.
+    Own,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: Kind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum FPart {
+    Lit(String),
+    Expr(Expr, Option<u32>),
+}
+
+#[derive(Clone, Debug)]
+pub enum Kind {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    FStr(Vec<FPart>),
+    Name(String),
+    Attr(Box<Expr>, String, Span),
+    Index(Box<Expr>, Box<Expr>),
+    Call(Box<Expr>, Vec<Arg>),
+    Bin(BinOp, Box<Expr>, Box<Expr>),
+    Logic(bool, Box<Expr>, Box<Expr>), // true = and
+    Not(Box<Expr>),
+    Neg(Box<Expr>),
+    IfElse(Box<Expr>, Box<Expr>, Box<Expr>), // cond, then, else
+    List(Vec<Expr>),
+    Comp { elem: Box<Expr>, var: (String, Span), iter: Box<Expr>, cond: Option<Box<Expr>> },
+}
+
+#[derive(Clone, Debug)]
+pub struct Arg {
+    pub name: Option<(String, Span)>,
+    pub is_mut: bool,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeExpr {
+    Name(String, Span),
+    List(Box<TypeExpr>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    Expr(Expr),
+    Assign { target: Expr, ty: Option<TypeExpr>, value: Expr },
+    Aug { target: Expr, op: BinOp, value: Expr },
+    If { arms: Vec<(Expr, Vec<Stmt>)>, els: Option<Vec<Stmt>> },
+    While { cond: Expr, body: Vec<Stmt> },
+    For { var: (String, Span), is_mut: bool, parallel: bool, iter: Expr, body: Vec<Stmt> },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Pass,
+    Assert(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: String,
+    pub span: Span,
+    pub conv: Conv,
+    /// `None` only for `self`.
+    pub ty: Option<TypeExpr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Func {
+    pub name: String,
+    pub span: Span,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    /// `None` for `unsafe extern def`.
+    pub body: Option<Vec<Stmt>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Struct {
+    pub name: String,
+    pub span: Span,
+    pub fields: Vec<(String, Span, TypeExpr)>,
+    pub methods: Vec<Func>,
+}
+
+#[derive(Default, Debug)]
+pub struct Module {
+    /// Empty for the root module.
+    pub name: String,
+    pub imports: Vec<(String, Span)>,
+    pub funcs: Vec<Func>,
+    pub structs: Vec<Struct>,
+    pub consts: Vec<(String, Span, Expr)>,
+}

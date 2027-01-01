@@ -1,0 +1,6 @@
+#! integer overflow
+#! overflow.wr:6:11
+def main():
+    x = 9223372036854775807
+    print("before")
+    print(x + 1)

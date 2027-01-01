@@ -1,0 +1,20 @@
+def escape(cr: float, ci: float) -> int:
+    x = 0.0
+    y = 0.0
+    for k in range(200):
+        xx = x * x
+        yy = y * y
+        if xx + yy > 4:
+            return k
+        y = 2 * x * y + ci
+        x = xx - yy + cr
+    return 200
+
+def main():
+    n = int(args()[0])
+    total = 0
+    parallel for row in range(n):
+        ci = 2.0 * float(row) / float(n) - 1.0
+        for col in range(n):
+            total += escape(3.0 * float(col) / float(n) - 2.0, ci)
+    print(total)

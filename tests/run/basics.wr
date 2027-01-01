@@ -1,0 +1,54 @@
+const LIMIT = 10
+const NAME = "wanger"
+const RATE = 0.5
+
+def fib(n: int) -> int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def classify(n: int) -> str:
+    if n < 0:
+        return "negative"
+    elif n == 0:
+        return "zero"
+    else:
+        return "positive"
+
+def bump(mut n: int, by: int):
+    n += by
+
+def main():
+    print("hello", NAME, LIMIT, RATE)
+    print(fib(20))
+    print(classify(-3), classify(0), classify(3))
+    # floor semantics
+    print(-7 // 2, -7 % 2, 7 // -2, 7 % -2, -8 // 4, -7 // 3, -7 % 3)
+    d = 3
+    m = -1
+    print(-7 // d, -7 % d, 7 // m, 7 % m)
+    print(1 << 10, -16 >> 2, 6 & 3, 6 | 3, 6 ^ 3)
+    print(9223372036854775807 +% 1)
+    print(-9223372036854775808)
+    x = 1.0
+    print(x, 2 * x, x / 3, 1e100, 1e16, 0.1 + 0.2, -0.0)
+    print(f"{x / 3:.3f} {{braces}} {NAME}")
+    print(1 < 2 and not False, 1 > 2 or x == 1.0)
+    n = 5
+    bump(mut n, 3)
+    print(n, "even" if n % 2 == 0 else "odd")
+    print(int(3.9), int(-3.9), float(3), int("  -42\n"), float("2.5"), int(True))
+    print(min(3, 4), max(3.5, 1), abs(-3), abs(-2.5), floor(-1.5), pow(2, 10))
+    total = 0
+    i = 0
+    while True:
+        i += 1
+        if i == 3: continue
+        if i > 5: break
+        total += i
+    print(total)
+    for i in range(10, 0, -3):
+        print(i)
+    for i in range(3, 3):
+        print("never", i)
+    print(9 * 1_000, 0xff, 0b101)

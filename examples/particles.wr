@@ -1,0 +1,17 @@
+struct Particle:
+    pos: float
+    vel: float
+
+def step(mut ps: List[Particle], dt: float):
+    for mut p in ps:
+        p.pos += p.vel * dt
+
+def main():
+    ps = [Particle(float(i), 1.5) for i in range(1000)]
+    for i in range(100):
+        step(mut ps, 0.01)
+
+    total = 0.0
+    parallel for i in range(len(ps)):
+        total += ps[i].pos
+    print(f"mean position {total / float(len(ps)):.3f}")

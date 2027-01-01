@@ -1,0 +1,6 @@
+#! data race: iterations of `parallel for` would all modify `t`
+def main():
+    t = 0
+    parallel for i in range(9):
+        t = i
+    print(t)
