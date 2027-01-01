@@ -1,0 +1,38 @@
+# Concurrent computation: count primes on all cores.
+#
+#   wanger run --release examples/primes.wr -- 5000000
+# Set WANGER_THREADS to choose the number of threads; the result does not depend on it.
+
+def is_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    d = 2
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 1
+    return True
+
+def main() -> Result[None]:
+    a = args()
+    limit = parse_int(a[0])? if len(a) > 0 else 200000
+    count = 0
+    parallel for n in range(limit):
+        if is_prime(n):
+            count += 1
+    print(f"{count} primes below {limit}")
+
+    # Every iteration may write its own element.
+    blocks = [0] * 10
+    size = limit // 10
+    parallel for b in range(10):
+        found = 0
+        for n in range(b * size, (b + 1) * size):
+            if is_prime(n):
+                found += 1
+        blocks[b] = found
+    print(blocks)
+    return Ok()
+
+def test_is_prime():
+    assert [n for n in range(30) if is_prime(n)] == [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]

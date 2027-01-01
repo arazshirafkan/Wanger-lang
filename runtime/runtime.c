@@ -407,6 +407,7 @@ void wr_eprint(const List *s) {
     if (s->len) fwrite(s->ptr, 1, (size_t)s->len, stderr);
     fputc('\n', stderr);
 }
+void wr_flush(void) { fflush(stdout); }
 void wr_exit(int64_t code) {
     fflush(stdout);
     _Exit((int)(code & 255));

@@ -18,6 +18,8 @@ commands:
   check        report errors without generating code
   test         run every `def test_*():` in the file
   emit-ir      print LLVM IR
+  fmt          format files in place; with --check, only report the ones that would change
+  explain CODE describe an error such as E05
 
 Without a file, commands use src/main.wr in the current directory.
 
@@ -96,6 +98,15 @@ fn real_main() -> i32 {
     let cmd = args.next().unwrap_or_default();
     match cmd.as_str() {
         "new" => return new_project(&args.next().unwrap_or_else(|| fail("usage: wanger new NAME"))),
+        "fmt" => return format_files(args.collect()),
+        "explain" => {
+            let code = args.next().unwrap_or_default();
+            let Some(text) = wanger::explain::text(&code) else {
+                fail(format!("no explanation for `{code}`; codes look like E05"));
+            };
+            println!("{text}");
+            return 0;
+        }
         "run" | "build" | "check" | "test" | "emit-ir" => {}
         "--version" => {
             println!("wanger {}", env!("CARGO_PKG_VERSION"));
@@ -170,6 +181,35 @@ fn real_main() -> i32 {
         }
     };
     let _ = std::fs::remove_dir_all(&tmp);
+    code
+}
+
+fn format_files(args: Vec<String>) -> i32 {
+    let check = args.iter().any(|a| a == "--check");
+    let mut files: Vec<PathBuf> = args.iter().filter(|a| *a != "--check").map(PathBuf::from).collect();
+    if files.is_empty() {
+        let dir = std::fs::read_dir("src").unwrap_or_else(|_| fail("no files given and no src directory here"));
+        files = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "wr")).collect();
+        files.sort();
+    }
+    let mut code = 0;
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap_or_else(|e| fail(format!("cannot read {}: {e}", f.display())));
+        let mut sm = SourceMap::default();
+        sm.add(f.display().to_string(), text.clone());
+        match wanger::fmt::format(&text) {
+            Err(d) => {
+                eprintln!("{}", d.render(&sm));
+                code = 1;
+            }
+            Ok(t) if t == text => {}
+            Ok(_) if check => {
+                println!("{} is not formatted", f.display());
+                code = 1;
+            }
+            Ok(t) => std::fs::write(&f, t).unwrap_or_else(|e| fail(format!("cannot write {}: {e}", f.display()))),
+        }
+    }
     code
 }
 

@@ -1,0 +1,54 @@
+# File processing: read a CSV file, skip and report bad lines, write a summary.
+#
+#   wanger run examples/sales.wr -- examples/sales.csv summary.csv
+
+struct Sale:
+    region: str
+    units: int
+    price: float
+
+struct Total:
+    units: int = 0
+    revenue: float = 0.0
+
+def parse_sale(line: str) -> Result[Sale]:
+    parts = line.split(",")
+    if len(parts) != 3:
+        return Err(Error(f"expected 3 fields, found {len(parts)}", ErrorKind.InvalidInput))
+    units = parse_int(parts[1]).context("units")?
+    price = parse_float(parts[2]).context("price")?
+    return Ok(Sale(parts[0].trim(), units, price))
+
+def summarize(text: str, mut totals: Dict[str, Total]) -> int:
+    bad = 0
+    lines = text.lines()
+    for i in range(1, len(lines)):
+        match parse_sale(lines[i]):
+            case Ok(sale):
+                if sale.region not in totals:
+                    totals[sale.region.clone()] = Total()
+                totals[sale.region].units += sale.units
+                totals[sale.region].revenue += float(sale.units) * sale.price
+            case Err(e):
+                eprint(f"line {i + 1}: {e}")
+                bad += 1
+    return bad
+
+def main() -> Result[None]:
+    a = args()
+    if len(a) != 2:
+        return Err(Error("usage: sales INPUT.csv OUTPUT.csv"))
+    totals: Dict[str, Total] = Dict()
+    bad = summarize(read_text(a[0])?, mut totals)
+    out = "region,units,revenue\n"
+    for region in totals:
+        out += f"{region},{totals[region].units},{totals[region].revenue:.2f}\n"
+    write_text(a[1], out)?
+    print(f"{len(totals)} regions, {bad} bad lines")
+    return Ok()
+
+def test_parse_sale():
+    s = parse_sale("north, 3, 2.5").unwrap()
+    assert s.region == "north" and s.units == 3 and s.price == 2.5
+    assert parse_sale("north,3").is_err()
+    assert parse_sale("north,x,1").is_err()

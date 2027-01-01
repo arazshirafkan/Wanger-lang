@@ -1,0 +1,269 @@
+# A JSON parser and printer. Reads a file, or runs on a built-in sample.
+#
+#   wanger run examples/json.wr -- data.json
+#   wanger test examples/json.wr
+
+enum Json:
+    Null
+    Bool(value: bool)
+    Number(value: float)
+    String(value: str)
+    Array(items: List[Json])
+    Object(fields: Dict[str, Json])
+
+    def write(self, mut out: str):
+        match self:
+            case Null:
+                out += "null"
+            case Bool(b):
+                out += "true" if b else "false"
+            case Number(x):
+                if x == floor(x) and abs(x) < 1e15:
+                    out += f"{x:.0f}"
+                else:
+                    out += str(x)
+            case String(s):
+                write_string(s, mut out)
+            case Array(items):
+                out += "["
+                for i in range(len(items)):
+                    if i > 0:
+                        out += ","
+                    items[i].write(mut out)
+                out += "]"
+            case Object(fields):
+                out += "{"
+                first = True
+                for key in fields:
+                    if not first:
+                        out += ","
+                    first = False
+                    write_string(key, mut out)
+                    out += ":"
+                    fields[key].write(mut out)
+                out += "}"
+
+    def to_text(self) -> str:
+        out = ""
+        self.write(mut out)
+        return out
+
+    # Field of an object, or `Null`.
+    def field(self, key: str) -> Json:
+        match self:
+            case Object(fields):
+                return fields.get_or(key, Json.Null)
+            case _:
+                return Json.Null
+
+const HEX = "0123456789abcdef"
+
+def write_string(s: str, mut out: str):
+    out += "\""
+    for i in range(len(s)):
+        c = int(s[i])
+        if s[i] == "\"" or s[i] == "\\":
+            out += "\\"
+            out.push(s[i])
+        elif s[i] == "\n":
+            out += "\\n"
+        elif c < 32:
+            out += "\\u00"
+            out.push(HEX[c >> 4])
+            out.push(HEX[c & 15])
+        else:
+            out.push(s[i])
+    out += "\""
+
+struct Parser:
+    text: str
+    pos: int = 0
+    depth: int = 0
+
+    def fail(self, what: str) -> Error:
+        return Error(f"{what} at byte {self.pos}", ErrorKind.InvalidInput)
+
+    def at(self, c: byte) -> bool:
+        return self.pos < len(self.text) and self.text[self.pos] == c
+
+    def skip_space(mut self):
+        while self.at(" ") or self.at("\n") or self.at("\t") or self.at("\r"):
+            self.pos += 1
+
+    def expect(mut self, c: str) -> Result[None]:
+        if not self.at(c[0]):
+            return Err(self.fail(f"expected `{c}`"))
+        self.pos += 1
+        return Ok()
+
+    def word(mut self, w: str, own value: Json) -> Result[Json]:
+        if not self.text[self.pos:].starts_with(w):
+            return Err(self.fail("unexpected character"))
+        self.pos += len(w)
+        return Ok(value)
+
+    def value(mut self) -> Result[Json]:
+        # The parser recurses, so bound the nesting of untrusted input.
+        if self.depth > 500:
+            return Err(self.fail("nested too deeply"))
+        self.depth += 1
+        v = self.value_inner()?
+        self.depth -= 1
+        return Ok(v)
+
+    def value_inner(mut self) -> Result[Json]:
+        self.skip_space()
+        if self.at("{"):
+            return self.object()
+        if self.at("["):
+            return self.array()
+        if self.at("\""):
+            return Ok(Json.String(self.string()?))
+        if self.at("t"):
+            return self.word("true", Json.Bool(True))
+        if self.at("f"):
+            return self.word("false", Json.Bool(False))
+        if self.at("n"):
+            return self.word("null", Json.Null)
+        return self.number()
+
+    def number(mut self) -> Result[Json]:
+        start = self.pos
+        while self.pos < len(self.text) and "+-.0123456789eE".contains(self.text[self.pos:self.pos + 1]):
+            self.pos += 1
+        if start == self.pos:
+            return Err(self.fail("expected a value"))
+        match parse_float(self.text[start:self.pos]):
+            case Ok(x):
+                return Ok(Json.Number(x))
+            case Err(_):
+                return Err(self.fail("malformed number"))
+
+    def array(mut self) -> Result[Json]:
+        self.expect("[")?
+        items: List[Json] = []
+        self.skip_space()
+        while not self.at("]"):
+            if len(items) > 0:
+                self.expect(",")?
+            items.append(self.value()?)
+            self.skip_space()
+        self.pos += 1
+        return Ok(Json.Array(items))
+
+    def object(mut self) -> Result[Json]:
+        self.expect("{")?
+        fields: Dict[str, Json] = Dict()
+        self.skip_space()
+        while not self.at("}"):
+            if len(fields) > 0:
+                self.expect(",")?
+                self.skip_space()
+            key = self.string()?
+            self.skip_space()
+            self.expect(":")?
+            fields[key] = self.value()?
+            self.skip_space()
+        self.pos += 1
+        return Ok(Json.Object(fields))
+
+    def string(mut self) -> Result[str]:
+        self.expect("\"")?
+        out = ""
+        while not self.at("\""):
+            if self.pos >= len(self.text):
+                return Err(self.fail("unterminated string"))
+            if self.at("\\"):
+                self.pos += 1
+                self.escape(mut out)?
+            else:
+                out.push(self.text[self.pos])
+                self.pos += 1
+        self.pos += 1
+        return Ok(out)
+
+    def escape(mut self, mut out: str) -> Result[None]:
+        if self.at("u"):
+            self.pos += 1
+            code = self.hex4()?
+            if code >= 55296 and code < 56320 and self.at("\\"):
+                # Surrogate pair
+                self.pos += 1
+                self.expect("u")?
+                low = self.hex4()?
+                if low < 56320 or low > 57343:
+                    return Err(self.fail("malformed surrogate pair"))
+                code = 65536 + (code - 55296) * 1024 + low - 56320
+            push_utf8(code, mut out)
+            return Ok()
+        names = "\"\\/bfnrt"
+        codes = [34, 92, 47, 8, 12, 10, 13, 9]
+        for i in range(len(names)):
+            if self.at(names[i]):
+                out.push(byte(codes[i]))
+                self.pos += 1
+                return Ok()
+        return Err(self.fail("unknown escape"))
+
+    def hex4(mut self) -> Result[int]:
+        v = 0
+        for _i in range(4):
+            if self.pos >= len(self.text):
+                return Err(self.fail("unterminated escape"))
+            d = HEX.find(self.text[self.pos:self.pos + 1].lower())
+            if d < 0:
+                return Err(self.fail("malformed \\u escape"))
+            v = v * 16 + d
+            self.pos += 1
+        return Ok(v)
+
+def push_utf8(code: int, mut out: str):
+    if code < 128:
+        out.push(byte(code))
+    elif code < 2048:
+        out.push(byte(192 | code >> 6))
+        out.push(byte(128 | code & 63))
+    elif code < 65536:
+        out.push(byte(224 | code >> 12))
+        out.push(byte(128 | code >> 6 & 63))
+        out.push(byte(128 | code & 63))
+    else:
+        out.push(byte(240 | code >> 18))
+        out.push(byte(128 | code >> 12 & 63))
+        out.push(byte(128 | code >> 6 & 63))
+        out.push(byte(128 | code & 63))
+
+def parse_json(text: str) -> Result[Json]:
+    p = Parser(text.clone())
+    v = p.value()?
+    p.skip_space()
+    if p.pos < len(p.text):
+        return Err(p.fail("unexpected text after the value"))
+    return Ok(v)
+
+def main() -> Result[None]:
+    a = args()
+    text = "{\"name\": \"Wanger\", \"tags\": [\"fast\", \"small\"], \"version\": 0.2, \"stable\": false}"
+    if len(a) > 0:
+        text = read_text(a[0])?
+    doc = parse_json(text)?
+    print(doc.to_text())
+    match doc.field("tags"):
+        case Array(items):
+            print(f"{len(items)} tags")
+        case _:
+            pass
+    return Ok()
+
+def test_round_trip():
+    for s in ["null", "[1,-2.5,1e+300]", "{\"a\":[{}],\"b\":\"\\\"\\\\\\n\"}", "[[],[[]]]", "\"\""]:
+        assert parse_json(s).unwrap().to_text() == s
+
+def test_escapes():
+    assert parse_json("\"\\u0041\\u00e9\\u20ac\\ud83d\\ude00\"").unwrap() == Json.String("Aé€😀")
+    assert parse_json(" [ 1 , 2 ] ").unwrap().to_text() == "[1,2]"
+
+def test_errors():
+    for bad in ["", "[1", "[1,]", "{\"a\" 1}", "tru", "\"\\x\"", "1 2", "\"abc", "-", "\"\\ud800\\u0041\""]:
+        assert parse_json(bad).is_err()
+    assert parse_json("[".repeat(100000)).is_err()

@@ -131,6 +131,7 @@ unsafe extern def wr_error_kind(code: int) -> int
 unsafe extern def wr_strerror(code: int, mut out: str)
 unsafe extern def wr_eprint(s: str)
 unsafe extern def wr_exit(code: int)
+unsafe extern def wr_flush()
 
 # ---- process, files, console ----
 
@@ -180,6 +181,10 @@ def read_line() -> Result[Option[str]]:
 # Print to standard error.
 def eprint(message: str):
     wr_eprint(message)
+
+# `print` is buffered; write out what it has collected. Happens automatically at exit.
+def flush():
+    wr_flush()
 
 # End the process now. Destructors of live values do not run.
 def exit(code: int):

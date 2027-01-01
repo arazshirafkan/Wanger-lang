@@ -7,6 +7,8 @@ pub mod borrowck;
 pub mod check;
 pub mod codegen;
 pub mod diag;
+pub mod explain;
+pub mod fmt;
 pub mod hir;
 pub mod lexer;
 pub mod parallel;

@@ -102,3 +102,118 @@ fn readme_example_runs() {
     let o = wanger(&["run"], &file, "4");
     assert_eq!(String::from_utf8_lossy(&o.stdout), "mean position 501.000\n");
 }
+
+fn example(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name)
+}
+
+/// Build with AddressSanitizer, so that examples are also checked for leaks.
+fn build_example(name: &str) -> PathBuf {
+    let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name).with_extension(std::env::consts::EXE_EXTENSION);
+    let o = Command::new(env!("CARGO_BIN_EXE_wanger")).args(["build", "--sanitize", "address", "-o"]).arg(&exe).arg(example(name)).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    exe
+}
+
+fn run(exe: &Path, args: &[&str], input: &str) -> (Option<i32>, String, String) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut c = Command::new(exe).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let o = c.wait_with_output().unwrap();
+    (o.status.code(), String::from_utf8_lossy(&o.stdout).into(), String::from_utf8_lossy(&o.stderr).into())
+}
+
+#[test]
+fn examples_pass_their_own_tests() {
+    for e in ["wordcount.wr", "sales.wr", "json.wr", "primes.wr", "http.wr"] {
+        let o = wanger(&["test", "--sanitize", "address"], &example(e), "4");
+        assert!(o.status.success(), "{e}\n{}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stdout).contains("... ok"), "{e} has no tests");
+    }
+}
+#[test]
+fn example_wordcount() {
+    let exe = build_example("wordcount.wr");
+    assert_eq!(run(&exe, &["-n", "2"], "a b a\nc B\n"), (Some(0), "2 a\n2 b\n".into(), "".into()));
+    let (code, _, err) = run(&exe, &["/no/such/file"], "");
+    assert_eq!(code, Some(1));
+    assert!(err.starts_with("error: cannot read \"/no/such/file\": "), "{err}");
+}
+#[test]
+fn example_sales() {
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("summary.csv");
+    let (code, text, err) = run(&build_example("sales.wr"), &[example("sales.csv").to_str().unwrap(), out.to_str().unwrap()], "");
+    assert_eq!((code, text.as_str()), (Some(0), "3 regions, 2 bad lines\n"), "{err}");
+    assert!(err.contains("line 4: units: not a valid int: \"five\"") && err.contains("line 7: expected 3 fields, found 1"), "{err}");
+    assert_eq!(std::fs::read_to_string(out).unwrap(), "region,units,revenue\nnorth,10,25.00\nsouth,10,97.00\neast,1,99.99\n");
+}
+#[test]
+fn example_json() {
+    let (code, text, err) = run(&build_example("json.wr"), &[], "");
+    assert_eq!(text, "{\"name\":\"Wanger\",\"tags\":[\"fast\",\"small\"],\"version\":0.2,\"stable\":false}\n2 tags\n", "{err}");
+    assert_eq!(code, Some(0), "{err}");
+}
+#[test]
+fn example_primes() {
+    let (code, text, err) = run(&build_example("primes.wr"), &["100000"], "");
+    assert_eq!((code, text.lines().next()), (Some(0), Some("9592 primes below 100000")), "{err}");
+}
+#[test]
+fn example_http() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let exe = build_example("http.wr");
+    let mut server = Command::new(&exe).args(["serve", "0", "5"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port = line.trim().rsplit(':').next().unwrap().to_string();
+    let get = |path: &str| run(&exe, &["get", "127.0.0.1", &port, path], "");
+    assert_eq!(get("/hello/Ada"), (Some(0), "200 Hello, Ada!\n".into(), "".into()));
+    assert_eq!(get("/missing").1, "404 no such page: /missing\n");
+    // Clients that misbehave get an error, and the server carries on.
+    drop(std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap());
+    let mut raw = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    raw.write_all(b"garbage\r\n\r\n").unwrap();
+    let mut reply = String::new();
+    raw.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+    assert_eq!(get("/").1, "200 Wanger says hi\n");
+    let o = server.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && err.contains("connection closed before the end of the headers"), "{err}");
+    // Nobody is listening any more: an error, not a crash.
+    let (code, _, err) = run(&exe, &["get", "127.0.0.1", &port, "/"], "");
+    assert_eq!(code, Some(1));
+    assert!(err.starts_with("error: request failed: cannot connect to 127.0.0.1"), "{err}");
+}
+
+/// The formatter keeps our own sources as they are and repairs disturbed spacing.
+#[test]
+fn formatter() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut n = 0;
+    for d in ["std", "examples", "tests/run", "tests/panic", "bench"] {
+        for f in std::fs::read_dir(root.join(d)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "wr")) {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let once = wanger::fmt::format(&text).unwrap_or_else(|d| panic!("{}: {}", f.display(), d.msg));
+            assert!(once == text, "{} is not formatted; run `wanger fmt`", f.display());
+            n += 1;
+        }
+    }
+    assert!(n > 10);
+    let messy = "def  f( a:int,b :int=-1 )->int :\n\n\n\n  # note\n  return -a*( b-1 )#end\n  # tail\ndef g():\n     xs=[ 1,\n 2 ]\n     h( xs [ 1 : ],k = 2 )\n";
+    let neat = "def f(a: int, b: int = -1) -> int:\n\n    # note\n    return -a * (b - 1)  #end\n    # tail\ndef g():\n    xs = [1,\n        2]\n    h(xs[1:], k=2)\n";
+    assert_eq!(wanger::fmt::format(messy).ok().unwrap(), neat);
+    assert_eq!(wanger::fmt::format(neat).ok().unwrap(), neat);
+}
+#[test]
+fn every_error_code_is_explained() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut codes = vec![];
+    for f in ["borrowck.rs", "parallel.rs", "check/mod.rs", "check/call.rs", "check/decl.rs"] {
+        let text = std::fs::read_to_string(root.join(f)).unwrap();
+        codes.extend(text.split(".code(\"").skip(1).map(|s| s[..3].to_string()));
+    }
+    assert!(codes.len() >= 8, "{codes:?}");
+    codes.iter().for_each(|c| assert!(wanger::explain::text(c).is_some(), "{c}"));
+}

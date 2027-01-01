@@ -1,0 +1,71 @@
+# A command-line tool: the most frequent words of some files, or of standard input.
+#
+#   wanger run examples/wordcount.wr -- -n 5 README.md
+
+struct Options:
+    top: int = 10
+    files: List[str] = []
+
+struct Entry:
+    word: str
+    count: int
+
+    # Order for sorting: most frequent first, then alphabetically.
+    def less(self, other: Entry) -> bool:
+        if self.count != other.count:
+            return self.count > other.count
+        return self.word < other.word
+
+def parse_args(argv: List[str]) -> Result[Options]:
+    opts = Options()
+    i = 0
+    while i < len(argv):
+        if argv[i] == "-n":
+            i += 1
+            if i == len(argv):
+                return Err(Error("-n needs a number", ErrorKind.InvalidInput))
+            opts.top = parse_int(argv[i]).context("-n")?
+        else:
+            opts.files.append(argv[i].clone())
+        i += 1
+    return Ok(opts)
+
+def count_words(text: str, mut counts: Dict[str, int]):
+    for word in text.words():
+        w = word.lower()
+        if w in counts:
+            counts[w] += 1
+        else:
+            counts[w] = 1
+
+def main() -> Result[None]:
+    opts = parse_args(args())?
+    counts: Dict[str, int] = Dict()
+    for file in opts.files:
+        count_words(read_text(file)?, mut counts)
+    if len(opts.files) == 0:
+        reading = True
+        while reading:
+            match read_line()?:
+                case Some(line):
+                    count_words(line, mut counts)
+                case None:
+                    reading = False
+    entries: List[Entry] = []
+    for word in counts:
+        entries.append(Entry(word.clone(), counts[word]))
+    entries.sort()
+    for e in entries[:min(opts.top, len(entries))]:
+        print(f"{e.count} {e.word}")
+    return Ok()
+
+def test_parse_args():
+    opts = parse_args(["-n", "3", "a.txt"]).unwrap()
+    assert opts.top == 3 and opts.files == ["a.txt"]
+    assert parse_args(["-n"]).is_err()
+    assert parse_args(["-n", "x"]).is_err()
+
+def test_order():
+    counts: Dict[str, int] = Dict()
+    count_words("b a B c", mut counts)
+    assert counts["b"] == 2 and counts["a"] == 1 and len(counts) == 3

@@ -1,0 +1,117 @@
+# A small HTTP/1.1 server and client over TCP.
+#
+#   wanger run examples/http.wr -- serve 8080
+#   wanger run examples/http.wr -- get 127.0.0.1 8080 /hello/Ada
+#
+# `serve PORT N` stops after N connections. Port 0 picks a free port and prints it.
+# Plain HTTP only: there is no TLS.
+
+const MAX_HEAD = 16384
+
+struct Request:
+    method: str
+    path: str
+
+struct Response:
+    status: int
+    body: str
+
+# Read up to the blank line that ends the headers. Returns the headers and what came after them.
+def read_head(mut conn: TcpStream) -> Result[List[str]]:
+    data = ""
+    while True:
+        end = data.find("\r\n\r\n")
+        if end >= 0:
+            return Ok([data[:end], data[end + 4:]])
+        if len(data) > MAX_HEAD:
+            return Err(Error("headers are too long", ErrorKind.InvalidInput))
+        part = conn.read(4096)?
+        if len(part) == 0:
+            return Err(Error("connection closed before the end of the headers", ErrorKind.ConnectionClosed))
+        data += part
+
+def parse_request(head: str) -> Result[Request]:
+    first = head.split("\r\n")[0].split(" ")
+    if len(first) != 3 or not first[2].starts_with("HTTP/1."):
+        return Err(Error("malformed request line", ErrorKind.InvalidInput))
+    return Ok(Request(first[0].clone(), first[1].clone()))
+
+def respond(req: Request) -> Response:
+    if req.method != "GET":
+        return Response(405, "only GET is supported\n")
+    if req.path == "/":
+        return Response(200, "Wanger says hi\n")
+    if req.path.starts_with("/hello/"):
+        return Response(200, f"Hello, {req.path[7:]}!\n")
+    return Response(404, f"no such page: {req.path}\n")
+
+def reason(status: int) -> str:
+    if status == 200:
+        return "OK"
+    if status == 404:
+        return "Not Found"
+    if status == 405:
+        return "Method Not Allowed"
+    return "Bad Request"
+
+def handle(mut conn: TcpStream) -> Result[None]:
+    conn.set_timeout(5.0)?
+    head = read_head(mut conn)?
+    res = Response(400, "malformed request\n")
+    match parse_request(head[0]):
+        case Ok(req):
+            res = respond(req)
+        case Err(_):
+            pass
+    conn.write(f"HTTP/1.1 {res.status} {reason(res.status)}\r\nContent-Length: {len(res.body)}\r\nConnection: close\r\n\r\n{res.body}")?
+    return Ok()
+
+def serve(port: int, connections: int) -> Result[None]:
+    listener = tcp_listen("127.0.0.1", port)?
+    print(f"listening on 127.0.0.1:{listener.port()}")
+    flush()
+    n = 0
+    while connections == 0 or n < connections:
+        conn = listener.accept()?
+        # One broken client must not stop the server.
+        match handle(mut conn):
+            case Ok(_):
+                pass
+            case Err(e):
+                eprint(f"connection {n}: {e}")
+        n += 1
+    return Ok()
+
+def get(host: str, port: int, path: str) -> Result[Response]:
+    conn = tcp_connect(host, port)?
+    conn.set_timeout(5.0)?
+    conn.write(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")?
+    head = read_head(mut conn)?
+    first = head[0].split(" ")
+    if len(first) < 2:
+        return Err(Error("malformed status line", ErrorKind.InvalidInput))
+    status = parse_int(first[1]).context("status")?
+    # `Connection: close` ends the body.
+    body = head[1].clone()
+    while True:
+        part = conn.read(4096)?
+        if len(part) == 0:
+            return Ok(Response(status, body))
+        body += part
+
+def main() -> Result[None]:
+    a = args()
+    if len(a) >= 2 and a[0] == "serve":
+        return serve(parse_int(a[1])?, parse_int(a[2])? if len(a) > 2 else 0)
+    if len(a) == 4 and a[0] == "get":
+        res = get(a[1], parse_int(a[2])?, a[3]).context("request failed")?
+        print(f"{res.status} {res.body.trim()}")
+        return Ok()
+    return Err(Error("usage: http serve PORT [CONNECTIONS] | http get HOST PORT PATH"))
+
+def test_requests():
+    assert respond(parse_request("GET / HTTP/1.1\r\nHost: x").unwrap()).status == 200
+    assert respond(Request("GET", "/hello/Bo")).body == "Hello, Bo!\n"
+    assert respond(Request("GET", "/x")).status == 404
+    assert respond(Request("POST", "/")).status == 405
+    assert parse_request("nonsense").is_err()
