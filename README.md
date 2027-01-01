@@ -26,24 +26,36 @@ def main():
 Ownership is checked at compile time, with no lifetime annotations:
 
 ```
-error: cannot read `xs` while it is being modified
-  --> demo.wr:7:18
+error[E05]: cannot read `xs` while it is being modified
+ --> demo.wr:7:18
   |
 7 |     copy(mut xs, xs)
   |                  ^^
-  --> demo.wr:7:14
+ --> demo.wr:7:14
   |
 7 |     copy(mut xs, xs)
   |              -- exclusive access starts here
+  = why: the change could free or move the memory the other use still points to
   = help: compute the value into a variable before this statement or loop
 ```
 
-**Status: 0.1, experimental.** The compiler, runtime, tests and benchmarks work. Error values, user
-generics, maps and async do not exist yet; [docs/ROADMAP.md](docs/ROADMAP.md) tracks every requirement.
+Failures are values, and the compiler does not let you ignore them:
+
+```python
+def read_port(path: str) -> Result[int]:
+    text = read_text(path)?
+    return parse_int(text.trim()).context("port")
+```
+
+**Status: 0.2, experimental.** Generics, enums, `match`, error values, hash tables, files, TCP and a
+formatter work and are tested. There is no async, package manager, debugger support or TLS, and nobody has
+used it in production. [docs/ROADMAP.md](docs/ROADMAP.md) tracks what is missing.
 
 ## Use
 
-Needs Rust to build the compiler, and `clang` and `lld` at run time (tested with version 18 on x86-64 Linux).
+Needs Rust to build the compiler, and `clang` and `lld` at run time (tested with version 18). CI builds and
+tests Linux on x86-64 and ARM64, macOS on ARM64, Windows on x86-64, and WebAssembly as a target;
+[details](docs/ROADMAP.md#platforms).
 
 ```sh
 cargo build --release
@@ -52,26 +64,33 @@ export PATH="$PWD/target/release:$PATH"
 wanger new hello && cd hello
 wanger run
 wanger test
+wanger fmt
 wanger build --release      # optimized; all safety checks stay on
 ```
 
 `wanger help` lists every option.
 
+[Examples](examples): a word counter, CSV processing, a JSON parser, parallel computation, and an HTTP server
+and client.
+
 ## Documentation
 
 - [Language reference](docs/LANGUAGE.md)
+- [Ownership](docs/OWNERSHIP.md): what the model allows, what it rules out, and why
 - [Design and trade-offs](docs/DESIGN.md): memory management, safety checks, what was given up
 - [Performance](docs/PERFORMANCE.md): method, results, limits of the evidence
+- [Testing](docs/TESTING.md): what is covered, and what is not
 - [Roadmap and status](docs/ROADMAP.md)
 
 ## Development
 
 ```sh
 cargo test                        # needs libclang-rt-18-dev for the sanitizer runs
-python3 bench/run.py              # cross-language benchmarks, two to three minutes on an idle machine
+python3 bench/run.py              # cross-language benchmarks, three minutes on an idle machine; --name NAME keeps older results
+python3 bench/loop_checks.py      # effect of moving safety checks out of loops
 python3 bench/regress.py          # performance regression gate
 python3 bench/ergonomics.py       # program-size comparison
 ```
 
 Every program in `tests/run` also runs under AddressSanitizer with leak checking and under
-ThreadSanitizer.
+ThreadSanitizer, and random variations of them check the compiler itself.
