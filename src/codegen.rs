@@ -188,7 +188,7 @@ pub fn generate(p: &Program, sm: &SourceMap, opt: &Options) -> String {
     m += &g.globals;
     m += &g.out;
     let probe = if opt.stack_probes { " \"probe-stack\"=\"inline-asm\"" } else { "" };
-    let san = opt.sanitize.as_ref().map_or(String::new(), |s| format!(" sanitize_{s}"));
+    let san = opt.sanitize.as_ref().filter(|s| *s != "undefined").map_or(String::new(), |s| format!(" sanitize_{s}"));
     let _ = writeln!(m, "attributes #0 = {{ nounwind{san}{probe} }}");
     m += METADATA;
     m

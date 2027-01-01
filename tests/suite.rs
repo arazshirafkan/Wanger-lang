@@ -33,6 +33,8 @@ fn wanger(args: &[&str], file: &Path, threads: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_wanger"))
         .args(args)
         .args(cross().iter().flat_map(|t| ["--target", t]))
+        // A panic ends the process without freeing anything, by design.
+        .env("ASAN_OPTIONS", if file.parent().is_some_and(|d| d.ends_with("panic")) { "detect_leaks=0" } else { "" })
         .arg(file)
         .env("WANGER_THREADS", threads)
         .output()
@@ -112,6 +114,21 @@ fn panics_dev() {
 #[test]
 fn panics_release() {
     each("panic", |c| messages(c, &wanger(&["run", "--release"], c, "4"), 101));
+}
+/// Reporting a panic must itself be free of memory errors and undefined behavior.
+#[test]
+fn panics_sanitized() {
+    if sanitizers() {
+        each("panic", |c| messages(c, &wanger(&["run", "--sanitize", "undefined"], c, "4"), 101));
+        each("panic", |c| messages(c, &wanger(&["run", "--sanitize", "address"], c, "4"), 101));
+    }
+}
+/// The runtime library is C; its undefined behavior would be ours.
+#[test]
+fn run_undefined_sanitizer() {
+    if sanitizers() {
+        output_matches(&["run", "--sanitize", "undefined"], "4");
+    }
 }
 #[test]
 fn readme_example_runs() {

@@ -33,7 +33,7 @@ options:
   --pgo-use FILE     optimize with a profile merged by llvm-profdata
   --target TRIPLE    compile for another platform (needs its C library and headers)
   --no-loop-opt      keep every safety check inside loops, even if proven redundant
-  --sanitize KIND    `address` or `thread`, for testing the compiler itself
+  --sanitize KIND    `address`, `thread` or `undefined` (runtime library only), for testing the compiler
 ";
 
 #[derive(Default)]
@@ -77,8 +77,8 @@ fn parse_opts(mut it: impl Iterator<Item = String>) -> Opts {
             "--pgo-use" => o.pgo_use = Some(val()),
             "--sanitize" => {
                 let k = val();
-                if k != "address" && k != "thread" {
-                    fail("--sanitize takes `address` or `thread`");
+                if !["address", "thread", "undefined"].contains(&k.as_str()) {
+                    fail("--sanitize takes `address`, `thread` or `undefined`");
                 }
                 o.sanitize = Some(k);
             }
@@ -253,6 +253,9 @@ fn link(ir: &str, tmp: &Path, out: &Path, o: &Opts, target: &Target) -> Result<(
     }
     if let Some(s) = &o.sanitize {
         flags.push(format!("-fsanitize={s}"));
+        if s == "undefined" {
+            flags.extend(["-fsanitize=float-cast-overflow", "-fno-sanitize-recover=all"].map(String::from));
+        }
     }
     if let Some(d) = &o.pgo_gen {
         flags.push(format!("-fprofile-generate={d}"));
