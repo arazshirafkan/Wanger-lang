@@ -240,6 +240,10 @@ fn formatter() {
     let neat = "def f(a: int, b: int = -1) -> int:\n\n    # note\n    return -a * (b - 1)  #end\n    # tail\ndef g():\n    xs = [1,\n        2]\n    h(xs[1:], k=2)\n";
     assert_eq!(wanger::fmt::format(messy).ok().unwrap(), neat);
     assert_eq!(wanger::fmt::format(neat).ok().unwrap(), neat);
+    // Spaces that keep two tokens apart stay, even where no program could be valid.
+    for odd in ["f(x= =1)\n", "f(x= ==1)\n", "x = 0 . 5\n", "x = 0.\t5\n", "x = (- > 1)\n"] {
+        assert!(wanger::fmt::format(odd).is_ok(), "{odd}");
+    }
 }
 #[test]
 fn every_error_code_is_explained() {

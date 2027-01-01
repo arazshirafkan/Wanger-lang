@@ -96,7 +96,7 @@ pub fn format(src: &str) -> Result<String, Diag> {
             let prev = i.checked_sub(1).map(|p| &here[p]);
             if let Some(p) = prev {
                 let before = i.checked_sub(2).map(|q| &here[q]).or(first.checked_sub(1).filter(|_| i == 1 && !open.is_empty()).map(|q| &toks[q]));
-                if space(before, p, t, open.last()) {
+                if space(before, p, t, open.last()) || p.hi < t.lo && merges(p.text, t.text) {
                     out.push(' ');
                 }
             }
@@ -126,6 +126,15 @@ pub fn format(src: &str) -> Result<String, Diag> {
         return Err(Diag::error(Span::default(), "formatting would change the program; please report this file as a bug"));
     }
     Ok(out)
+}
+
+/// Would `a` and `b` read as something else without the space the author put between them?
+/// Only happens in invalid programs, such as `f(x= =1)` or `0. 5`, which must not turn into valid ones.
+fn merges(a: &str, b: &str) -> bool {
+    let number = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    let sign = |s: &str| s.chars().all(|c| c.is_ascii_punctuation() && !"()[]\"'".contains(c));
+    let joined = format!("{a}{b}");
+    number(a) && b == "." || a == "." && number(b) || sign(a) && sign(b) && !tokens(&joined).is_ok_and(|t| t.len() == 2 && t[0].text == a)
 }
 
 /// Is there a space between `a` and `b`? `before` precedes `a`.
