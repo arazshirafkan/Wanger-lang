@@ -112,7 +112,11 @@ pub fn format(src: &str) -> Result<String, Diag> {
             }
         }
         if !comment.is_empty() {
-            out.push_str(if here.is_empty() { "" } else { "  " });
+            if let Some(t) = here.last() {
+                // At least two spaces; more are kept, since comments may be aligned.
+                let gap = src[t.hi..end].len() - src[t.hi..end].trim_start_matches(' ').len();
+                out.push_str(&" ".repeat(gap.max(2)));
+            }
             out.push_str(comment);
         }
         out.push('\n');

@@ -252,3 +252,34 @@ fn every_error_code_is_explained() {
     assert!(codes.len() >= 8, "{codes:?}");
     codes.iter().for_each(|c| assert!(wanger::explain::text(c).is_some(), "{c}"));
 }
+
+/// Every complete example in the documentation compiles, runs and is formatted.
+#[test]
+fn documentation_examples_run() {
+    let mut n = 0;
+    for doc in ["LANGUAGE.md", "OWNERSHIP.md", "DESIGN.md", "PERFORMANCE.md", "TESTING.md"] {
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs").join(doc)).unwrap();
+        for block in text.split("```python\n").skip(1).filter_map(|b| b.split("```").next()).filter(|b| b.contains("def main()")) {
+            n += 1;
+            let f = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("doc{n}.wr"));
+            std::fs::write(&f, block).unwrap();
+            let o = wanger(&["run"], &f, "4");
+            assert!(o.status.success(), "{doc}: {block}\n{}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(wanger::fmt::format(block).ok().unwrap(), block);
+        }
+    }
+    assert!(n >= 4);
+}
+
+/// Mistakes on the command line give a message, not a crash.
+#[test]
+fn unusable_input_is_reported() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(dir.join("empty.wr"), "").unwrap();
+    std::fs::write(dir.join("latin1.wr"), b"def main():\n    print(\"\xe9\")\n").unwrap();
+    for (file, msg) in [("missing.wr", "cannot read"), ("empty.wr", "main"), ("latin1.wr", "cannot read"), ("", "cannot read")] {
+        let o = Command::new(env!("CARGO_BIN_EXE_wanger")).arg("run").arg(dir.join(file)).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.code() == Some(1) && err.starts_with("error: ") && err.contains(msg), "{file}: {}\n{err}", o.status);
+    }
+}

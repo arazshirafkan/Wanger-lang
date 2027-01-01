@@ -106,6 +106,10 @@ impl Diag {
         };
         let name = self.code.map_or(name.to_string(), |k| format!("{name}[{k}]"));
         let mut out = format!("{}: {}\n", c(color, &name), c("1", &self.msg));
+        if sm.files.is_empty() {
+            // The main file could not be read, so there is nothing to show.
+            return out;
+        }
         let mut snippet = |span: Span, label: &str, mark: char, color: &str| {
             let (path, line, col, text) = sm.locate(span.lo);
             let w = line.to_string().len();

@@ -132,6 +132,10 @@ fn front_end_never_crashes() {
             ds.iter().for_each(|d| {
                 d.render(&sm);
             });
+            match wanger::fmt::format(&text) {
+                Ok(t) => assert!(wanger::fmt::format(&t).is_ok_and(|u| u == t), "formatting twice differs from once"),
+                Err(d) => assert!(!d.msg.contains("would change the program"), "{}", d.msg),
+            }
         }));
         if ok.is_err() {
             bad.lock().unwrap().push(format!("--- seed {i}\n{text}"));
