@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
 #define _CRT_SECURE_NO_WARNINGS
+#define _CRT_RAND_S
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
@@ -26,6 +27,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -51,13 +53,10 @@ static int64_t cpu_count(void) {
     return s.dwNumberOfProcessors;
 }
 static void random_bytes(void *p, size_t n) {
-    // Mixes clocks, process id and address layout: enough to vary hash seeds, not for cryptography.
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    uint64_t x = (uint64_t)c.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)(uintptr_t)&c;
     for (size_t i = 0; i < n; i++) {
-        x = (x ^ (x >> 31)) * 0x9E3779B97F4A7C15u + i;
-        ((unsigned char *)p)[i] = (unsigned char)(x >> 56);
+        unsigned r = 0;
+        rand_s(&r);  // the system's generator, unlike rand()
+        ((unsigned char *)p)[i] = (unsigned char)r;
     }
 }
 #elif defined(__wasi__)
@@ -73,7 +72,15 @@ static void random_bytes(void *p, size_t n) { (void)!getentropy(p, n); }
 typedef pthread_t Thread;
 #define THREAD_FN static void *
 #define THREAD_RET NULL
-static int thread_start(Thread *t, void *(*f)(void *), void *arg) { return pthread_create(t, NULL, f, arg) == 0; }
+static int thread_start(Thread *t, void *(*f)(void *), void *arg) {
+    // As much stack as the main thread has; the default is only 512 KiB on macOS.
+    pthread_attr_t a;
+    if (pthread_attr_init(&a) != 0) return 0;
+    pthread_attr_setstacksize(&a, 8 << 20);
+    int ok = pthread_create(t, &a, f, arg) == 0;
+    pthread_attr_destroy(&a);
+    return ok;
+}
 static void thread_join(Thread t) { pthread_join(t, NULL); }
 static int64_t cpu_count(void) {
 #ifdef __linux__
@@ -82,9 +89,6 @@ static int64_t cpu_count(void) {
 #endif
     return sysconf(_SC_NPROCESSORS_ONLN);
 }
-#ifdef __linux__
-#include <sys/random.h>
-#endif
 static void random_bytes(void *p, size_t n) { (void)!getentropy(p, n); }
 #endif
 

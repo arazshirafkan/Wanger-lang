@@ -1,0 +1,12 @@
+# Every thread has room for deep recursion, whatever the platform's default stack size.
+
+def depth(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + depth(n - 1)
+
+def main():
+    total = 0
+    parallel for i in range(16):
+        total += depth(10000 + i)
+    print(total)

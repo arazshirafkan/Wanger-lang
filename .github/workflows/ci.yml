@@ -26,7 +26,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y clang-18 lld-18 libclang-rt-18-dev
           echo WANGER_CLANG=clang-18 >> "$GITHUB_ENV"
       - run: clang --version
-      - run: cargo test
+      - run: cargo test --no-fail-fast
   wasm:
     runs-on: ubuntu-24.04
     steps:

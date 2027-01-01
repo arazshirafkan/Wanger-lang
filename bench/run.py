@@ -71,6 +71,7 @@ def main():
             w = [s["wall"] for s in samples[l]]
             data[b][l] = {
                 "wall_s": statistics.median(w), "wall_min_s": min(w), "wall_max_s": max(w),
+                "wall_sd_s": statistics.stdev(w) if len(w) > 1 else 0.0, "wall_all_s": w,
                 "cpu_s": statistics.median(s["cpu"] for s in samples[l]),
                 "rss_kib": max(s["rss_kib"] for s in samples[l]),
                 "build_s": built[l]["build_s"], "size_bytes": built[l]["size"],
@@ -119,6 +120,8 @@ def report(meta, data, benches, langs):
             gm = {l: math.exp(sum(math.log(data[b][l]["wall_s"] / data[b]["cpp"]["wall_s"]) for b in work) / len(work))
                   for l in langs if not any(data[b][l]["reduced_input"] for b in work)}
             o.insert(-1, "| **geomean (without hello)** | " + " | ".join(f"**{gm[l]:.2f}**" if l in gm else "n/a" for l in langs) + " |")
+    o += table("Relative standard deviation of wall time (%)", "Between the rounds of this run. Smaller differences than this mean nothing.",
+               lambda d, b: f"{d['wall_sd_s'] / d['wall_s'] * 100:.0f}")
     o += table("CPU time (ms, median)", "User plus system time over all threads; compare with wall time for `mandel`.", num(lambda d: f"{d['cpu_s'] * 1e3:.0f}"))
     o += table("Peak memory (MiB)", "Maximum resident set size, including shared libc pages.", num(lambda d: f"{d['rss_kib'] / 1024:.1f}"))
     o += table("Build time (ms)", "One cold optimized build per program; Go may use its package cache.",
