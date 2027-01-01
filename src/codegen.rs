@@ -121,8 +121,8 @@ pub struct Options {
     pub tests: bool,
     /// Decide safety checks of inner loops before entering them (ranges.rs).
     pub loop_opt: bool,
-    /// Target is x86-64.
-    pub x86: bool,
+    /// Ask for stack probes (see target.rs).
+    pub stack_probes: bool,
 }
 
 pub struct Gen<'a> {
@@ -187,7 +187,7 @@ pub fn generate(p: &Program, sm: &SourceMap, opt: &Options) -> String {
     }
     m += &g.globals;
     m += &g.out;
-    let probe = if opt.x86 { " \"probe-stack\"=\"inline-asm\"" } else { "" };
+    let probe = if opt.stack_probes { " \"probe-stack\"=\"inline-asm\"" } else { "" };
     let san = opt.sanitize.as_ref().map_or(String::new(), |s| format!(" sanitize_{s}"));
     let _ = writeln!(m, "attributes #0 = {{ nounwind{san}{probe} }}");
     m += METADATA;

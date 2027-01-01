@@ -2,6 +2,9 @@
 //!   tests/run    must print exactly the matching `.out` file (dev, release, ASan+LSan, TSan)
 //!   tests/fail   must be rejected, with every `#! text` line present in the diagnostics
 //!   tests/panic  must exit with status 101 and the given messages
+//!
+//! WANGER_TEST_TARGET=<triple> runs the cases for another target, started with WANGER_RUNNER.
+//! Checks that need to start a program directly, or a sanitizer, are then skipped.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,9 +18,21 @@ fn cases(dir: &str) -> Vec<PathBuf> {
     v
 }
 
+fn cross() -> Option<String> {
+    std::env::var("WANGER_TEST_TARGET").ok()
+}
+fn sanitizers() -> bool {
+    let yes = cross().is_none() && !cfg!(windows);
+    if !yes {
+        eprintln!("skipped: no sanitizers for this target");
+    }
+    yes
+}
+
 fn wanger(args: &[&str], file: &Path, threads: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_wanger"))
         .args(args)
+        .args(cross().iter().flat_map(|t| ["--target", t]))
         .arg(file)
         .env("WANGER_THREADS", threads)
         .output()
@@ -76,11 +91,15 @@ fn run_release_single_thread() {
 }
 #[test]
 fn run_address_sanitizer() {
-    output_matches(&["run", "--sanitize", "address"], "4");
+    if sanitizers() {
+        output_matches(&["run", "--sanitize", "address"], "4");
+    }
 }
 #[test]
 fn run_thread_sanitizer() {
-    output_matches(&["run", "--sanitize", "thread"], "4");
+    if sanitizers() {
+        output_matches(&["run", "--sanitize", "thread"], "4");
+    }
 }
 #[test]
 fn rejects() {
@@ -107,10 +126,11 @@ fn example(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name)
 }
 
-/// Build with AddressSanitizer, so that examples are also checked for leaks.
+/// Build with AddressSanitizer where possible, so that examples are also checked for leaks.
 fn build_example(name: &str) -> PathBuf {
+    let flags: &[&str] = if sanitizers() { &["build", "--sanitize", "address"] } else { &["build"] };
     let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name).with_extension(std::env::consts::EXE_EXTENSION);
-    let o = Command::new(env!("CARGO_BIN_EXE_wanger")).args(["build", "--sanitize", "address", "-o"]).arg(&exe).arg(example(name)).output().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_wanger")).args(flags).arg("-o").arg(&exe).arg(example(name)).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     exe
 }
@@ -127,13 +147,16 @@ fn run(exe: &Path, args: &[&str], input: &str) -> (Option<i32>, String, String) 
 #[test]
 fn examples_pass_their_own_tests() {
     for e in ["wordcount.wr", "sales.wr", "json.wr", "primes.wr", "http.wr"] {
-        let o = wanger(&["test", "--sanitize", "address"], &example(e), "4");
+        let o = wanger(if sanitizers() { &["test", "--sanitize", "address"] } else { &["test"] }, &example(e), "4");
         assert!(o.status.success(), "{e}\n{}", String::from_utf8_lossy(&o.stderr));
         assert!(String::from_utf8_lossy(&o.stdout).contains("... ok"), "{e} has no tests");
     }
 }
 #[test]
 fn example_wordcount() {
+    if cross().is_some() {
+        return;
+    }
     let exe = build_example("wordcount.wr");
     assert_eq!(run(&exe, &["-n", "2"], "a b a\nc B\n"), (Some(0), "2 a\n2 b\n".into(), "".into()));
     let (code, _, err) = run(&exe, &["/no/such/file"], "");
@@ -142,6 +165,9 @@ fn example_wordcount() {
 }
 #[test]
 fn example_sales() {
+    if cross().is_some() {
+        return;
+    }
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("summary.csv");
     let (code, text, err) = run(&build_example("sales.wr"), &[example("sales.csv").to_str().unwrap(), out.to_str().unwrap()], "");
     assert_eq!((code, text.as_str()), (Some(0), "3 regions, 2 bad lines\n"), "{err}");
@@ -150,17 +176,26 @@ fn example_sales() {
 }
 #[test]
 fn example_json() {
+    if cross().is_some() {
+        return;
+    }
     let (code, text, err) = run(&build_example("json.wr"), &[], "");
     assert_eq!(text, "{\"name\":\"Wanger\",\"tags\":[\"fast\",\"small\"],\"version\":0.2,\"stable\":false}\n2 tags\n", "{err}");
     assert_eq!(code, Some(0), "{err}");
 }
 #[test]
 fn example_primes() {
+    if cross().is_some() {
+        return;
+    }
     let (code, text, err) = run(&build_example("primes.wr"), &["100000"], "");
     assert_eq!((code, text.lines().next()), (Some(0), Some("9592 primes below 100000")), "{err}");
 }
 #[test]
 fn example_http() {
+    if cross().is_some() {
+        return;
+    }
     use std::io::{BufRead, BufReader, Read, Write};
     let exe = build_example("http.wr");
     let mut server = Command::new(&exe).args(["serve", "0", "5"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();

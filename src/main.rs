@@ -1,6 +1,7 @@
 //! `wanger`: command-line driver.
 use wanger::codegen::Options;
 use wanger::diag::{Level, SourceMap};
+use wanger::target::Target;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
@@ -128,11 +129,12 @@ fn real_main() -> i32 {
         }
         "src/main.wr".into()
     }));
+    let target = o.target.as_ref().map_or_else(Target::host, |t| Target::parse(t).unwrap_or_else(|e| fail(e)));
     let opt = Options {
         sanitize: o.sanitize.clone(),
         tests: cmd == "test",
         loop_opt: o.release && !o.no_loop_opt,
-        x86: o.target.as_ref().map_or(cfg!(target_arch = "x86_64"), |t| t.starts_with("x86_64")),
+        stack_probes: target.stack_probes(),
     };
     let mut sm = SourceMap::default();
     let (ir, diags) = wanger::compile(&file, &|p| std::fs::read_to_string(p).map_err(|e| e.to_string()), &opt, &mut sm);
@@ -156,10 +158,10 @@ fn real_main() -> i32 {
     std::fs::create_dir_all(&tmp).unwrap_or_else(|e| fail(format!("cannot create {}: {e}", tmp.display())));
     let out = match (&o.out, cmd.as_str()) {
         (Some(p), _) => PathBuf::from(p),
-        (None, "build") => default_output(&file),
-        _ => tmp.join("program"),
+        (None, "build") => default_output(&file, target.exe_suffix()),
+        _ => tmp.join(format!("program{}", target.exe_suffix())),
     };
-    let built = link(&ir, &tmp, &out, &o);
+    let built = link(&ir, &tmp, &out, &o, &target);
     let code = match built {
         Err(e) => {
             eprintln!("error: {e}");
@@ -168,7 +170,18 @@ fn real_main() -> i32 {
         Ok(()) if cmd == "build" => 0,
         Ok(()) => {
             let exe = std::fs::canonicalize(&out).unwrap_or(out);
-            match Command::new(&exe).args(&o.args).status() {
+            // For programs this machine cannot run directly, e.g. WANGER_RUNNER="qemu-aarch64 -L /sysroot".
+            let runner = std::env::var("WANGER_RUNNER").ok().filter(|_| target.triple.is_some()).unwrap_or_default();
+            let mut words = runner.split_whitespace();
+            let mut c = match words.next() {
+                Some(r) => {
+                    let mut c = Command::new(r);
+                    c.args(words).arg(&exe);
+                    c
+                }
+                None => Command::new(&exe),
+            };
+            match c.args(&o.args).status() {
                 Ok(s) => s.code().unwrap_or_else(|| {
                     eprintln!("error: program terminated by a signal ({s})");
                     101
@@ -213,17 +226,20 @@ fn format_files(args: Vec<String>) -> i32 {
     code
 }
 
-fn default_output(file: &Path) -> PathBuf {
+fn default_output(file: &Path, suffix: &str) -> PathBuf {
     if file == Path::new("src/main.wr") {
         // Project build: build/<directory name>
         let name = std::env::current_dir().ok().and_then(|d| d.file_name().map(|n| n.to_owned())).unwrap_or("program".into());
+        let name = format!("{}{suffix}", name.to_string_lossy());
         let _ = std::fs::create_dir_all("build");
         return Path::new("build").join(name);
     }
-    file.with_extension("")
+    let mut f = file.with_extension("").into_os_string();
+    f.push(suffix);
+    f.into()
 }
 
-fn link(ir: &str, tmp: &Path, out: &Path, o: &Opts) -> Result<(), String> {
+fn link(ir: &str, tmp: &Path, out: &Path, o: &Opts, target: &Target) -> Result<(), String> {
     let cc = std::env::var("WANGER_CLANG").unwrap_or_else(|_| "clang".into());
     let (ll, rt) = (tmp.join("program.ll"), tmp.join("runtime.c"));
     let w = |p: &Path, s: &str| std::fs::write(p, s).map_err(|e| format!("cannot write {}: {e}", p.display()));
@@ -231,9 +247,7 @@ fn link(ir: &str, tmp: &Path, out: &Path, o: &Opts) -> Result<(), String> {
     w(&rt, RUNTIME)?;
     let mut flags: Vec<String> = vec!["-Wno-override-module".into()];
     flags.push(if o.release { "-O3" } else { "-O1" }.into());
-    if o.release {
-        flags.extend(["-flto", "-fuse-ld=lld", "-Wl,--gc-sections", "-Wl,-s"].map(String::from));
-    }
+    flags.extend(target.flags(o.release));
     if o.native {
         flags.push("-march=native".into());
     }
@@ -247,7 +261,7 @@ fn link(ir: &str, tmp: &Path, out: &Path, o: &Opts) -> Result<(), String> {
         flags.push(format!("-fprofile-use={f}"));
     }
     let mut c = Command::new(&cc);
-    c.args(&flags).arg(&ll).arg(&rt).arg("-o").arg(out).args(["-pthread", "-lm"]);
+    c.args(&flags).arg(&ll).arg(&rt).arg("-o").arg(out).args(target.libs());
     c.args(o.links.iter().map(|l| format!("-l{l}")));
     let r = c.output().map_err(|e| format!("cannot run `{cc}`: {e}; install clang and lld (tested with version 18), or set WANGER_CLANG"))?;
     if !r.status.success() {

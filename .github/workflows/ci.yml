@@ -7,14 +7,36 @@ permissions:
   contents: read
 
 jobs:
+  # Each platform builds from a clean checkout and runs the whole suite natively.
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: macos-arm64, os: macos-14 }
+          - { name: windows-x86_64, os: windows-2022 }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang-18 lld-18 libclang-rt-18-dev
+          echo WANGER_CLANG=clang-18 >> "$GITHUB_ENV"
+      - run: clang --version
+      - run: cargo test
+  wasm:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18 libclang-rt-18-dev
-      - run: cargo test
+      - run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32
+      - run: cargo test --test suite
         env:
           WANGER_CLANG: clang-18
+          WANGER_TEST_TARGET: wasm32-wasi
+          WANGER_RUNNER: node --no-warnings ${{ github.workspace }}/tests/wasi.mjs
   performance:
     runs-on: ubuntu-24.04
     steps:

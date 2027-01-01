@@ -14,6 +14,7 @@ pub mod lexer;
 pub mod parallel;
 pub mod parser;
 pub mod ranges;
+pub mod target;
 
 use codegen::Options;
 use diag::{Diag, Level, SourceMap, Span};

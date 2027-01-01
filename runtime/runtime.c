@@ -126,10 +126,15 @@ static _Noreturn void panic_str(const char *what, const List *s, const char *loc
 
 // ---- memory ----
 
+// n * size, which must be addressable. Computed in 64 bits even where size_t has 32.
+static size_t byte_count(int64_t n, int64_t size) {
+    int64_t b;
+    if (__builtin_mul_overflow(n, size, &b) || b > PTRDIFF_MAX) wr_panic("out of memory", "allocator");
+    return (size_t)b;
+}
 void *wr_alloc(int64_t n, int64_t size, int32_t zero) {
-    size_t bytes;
     if (n <= 0) return NULL;
-    if (__builtin_mul_overflow((size_t)n, (size_t)size, &bytes) || bytes > INT64_MAX) wr_panic("out of memory", "allocator");
+    size_t bytes = byte_count(n, size);
     void *p = zero ? calloc(1, bytes) : malloc(bytes);
     if (!p) wr_panic("out of memory", "allocator");
     return p;
@@ -139,8 +144,7 @@ static void reserve(List *l, int64_t size, int64_t need) {
     int64_t cap = l->cap * 2;
     if (cap < need) cap = need;
     if (cap < 4) cap = 4;
-    size_t bytes;
-    if (__builtin_mul_overflow((size_t)cap, (size_t)size, &bytes) || bytes > INT64_MAX) wr_panic("out of memory", "allocator");
+    size_t bytes = byte_count(cap, size);
     char *p = realloc(l->cap ? l->ptr : NULL, bytes);
     if (!p) wr_panic("out of memory", "allocator");
     if (!l->cap && l->len) memcpy(p, l->ptr, (size_t)(l->len * size));
