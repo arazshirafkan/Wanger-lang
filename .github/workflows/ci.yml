@@ -19,8 +19,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18
       - run: echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
-      - run: cargo build --release
-      # Shared runners are noisy and differ from the machine that recorded the baseline.
-      - run: python3 bench/regress.py --time-tolerance 0.5
+      # Compare with the previous commit's compiler on this same runner; ratios do not transfer
+      # between CPU models. For a pull request, HEAD^ is the target branch.
+      - run: |
+          git worktree add ../before HEAD^
+          cargo build --release &
+          (cd ../before && cargo build --release) &
+          wait
+      - run: WANGER=$PWD/../before/target/release/wanger python3 bench/regress.py --update --baseline ../before.json
+      - run: python3 bench/regress.py --baseline ../before.json

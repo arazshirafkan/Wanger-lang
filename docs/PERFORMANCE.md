@@ -16,6 +16,8 @@ Whole-process wall time, geometric mean over eight workloads, relative to C++ (`
   Rust.
 - It is close to C++ (within about 7%) on `sieve`, `matmul`, `qsort` and `mandel`. With spreads of 10-30%
   between runs, differences that small are not meaningful.
+- **Ratios depend on the CPU.** On a GitHub Actions runner `matmul` was 1.70x and `fib` 1.86x C++, worse than
+  in the table above.
 - It is clearly behind on `fib` (1.62x), `fileio` (1.27x) and `nbody` (1.19x).
 - It is ahead on `trees` (0.75x). That compares one allocation pattern through `std::vector`; it is not
   evidence of a general advantage.
@@ -30,6 +32,10 @@ Python ran reduced inputs on most workloads, so it has no mean. On the two with 
 
 - **Overflow checks** explain `fib`: Rust with the same checks is equally slow, and replacing `+`/`-` by
   `+%`/`-%` in `bench/programs/fib/main.wr` cut Wanger's time from 205 ms to 88 ms (best of 7).
+- **Checks block auto-vectorization.** LLVM vectorizes the inner loop of `matmul` for C++ but not for
+  Wanger, because bounds and overflow checks can leave the loop early. Using wrapping index arithmetic
+  alone does not help. How much this costs depends on the machine, as above. Proving or hoisting these
+  checks is the most valuable optimization to do next; until then, `float4` gives explicit SIMD.
 - **`nbody`** is not explained by overflow checks, since Rust's time does not change with them. Likely
   causes are bounds checks that LLVM 18 does not remove and the older LLVM (rustc bundles a newer one);
   this has not been investigated.
@@ -55,8 +61,9 @@ async I/O are not measured.
 ## Regression gate
 
 `python3 bench/regress.py` compares Wanger's time relative to C++, and binary size, with `bench/baseline.json`
-and fails on more than 25% or 10% growth. CI allows 50% for time because shared runners are noisy, so it only
-catches large regressions. Smaller changes need a run on a quiet machine.
+and fails on more than 25% or 10% growth. The checked-in baseline belongs to the machine described in
+`latest.md`. CI instead builds the previous commit's compiler and compares both on the same runner. Gradual
+slowdowns below 25% per commit pass CI, so rerun the full benchmarks before a release.
 
 Ergonomics are measured separately by `bench/ergonomics.py`
 ([results](../bench/results/ergonomics.md)): the nine programs take 1418 tokens in Wanger, 1442 in Python

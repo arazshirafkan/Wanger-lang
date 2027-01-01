@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAMS = ROOT / "bench" / "programs"
 OUT = ROOT / "bench" / "out"
-WANGER = ROOT / "target" / "release" / "wanger"
+WANGER = Path(os.environ.get("WANGER", ROOT / "target" / "release" / "wanger"))
 
 # Arguments are chosen so native programs run for roughly 0.1-0.4 s.
 BENCHES = {

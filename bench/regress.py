@@ -8,11 +8,16 @@ time before it is reported.
 
     python3 bench/regress.py            compare with bench/baseline.json
     python3 bench/regress.py --update   record a new baseline (commit it with the reason)
+
+The ratio still depends on the CPU, so a baseline is only valid on the kind of machine that recorded it.
+CI therefore records one on the spot with the previous commit's compiler (WANGER=path selects the
+compiler, --baseline the file) and compares the new compiler against that.
 """
 import argparse
 import json
 import statistics
 import sys
+from pathlib import Path
 
 from common import BENCHES, OUT, ROOT, build, measure
 
@@ -31,12 +36,13 @@ def ratio(built, bench, rounds):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--update", action="store_true")
+    ap.add_argument("--baseline", type=Path, default=BASELINE)
     ap.add_argument("--rounds", type=int, default=7)
     ap.add_argument("--time-tolerance", type=float, default=0.25)
     ap.add_argument("--size-tolerance", type=float, default=0.10)
     a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
-    base = {} if a.update else json.loads(BASELINE.read_text())
+    base = {} if a.update else json.loads(a.baseline.read_text())
     now, bad = {}, []
     for b in BENCHES:
         built = {l: build(b, l) for l in ("wanger", "cpp")}
@@ -52,7 +58,7 @@ def main():
         now[b] = {"ratio": round(r, 3), "size": size}
         print(f"{b:8} {r:5.2f}x C++ {size:8} bytes", flush=True)
     if a.update:
-        BASELINE.write_text(json.dumps(now, indent=1) + "\n")
+        a.baseline.write_text(json.dumps(now, indent=1) + "\n")
     if bad:
         print("\nREGRESSIONS\n" + "\n".join(bad))
         sys.exit(1)

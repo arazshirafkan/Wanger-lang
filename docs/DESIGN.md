@@ -70,7 +70,8 @@ function is thread-safe if it is called from `parallel for`.
   dispatch and no run-time type information.
 - Structs are stored inline in lists. `List[T]` and `str` are `{ptr, len, cap}`.
 - Alias metadata tells LLVM that writing elements cannot change a list's length or data pointer, so both
-  stay in registers inside loops.
+  stay in registers inside loops. Loops containing safety checks are still usually not auto-vectorized
+  (see [PERFORMANCE.md](PERFORMANCE.md)).
 - `--release` links the runtime with LTO. `--pgo-gen` / `--pgo-use` drive LLVM's profile-guided
   optimization. `--native` enables the CPU's full instruction set.
 - Floating point is strict IEEE 754: no fast-math, so sums are not auto-vectorized. Use `float4` to
