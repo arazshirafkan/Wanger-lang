@@ -56,12 +56,15 @@ def env():
     return {k: v for k, v in os.environ.items() if k not in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "WANGER_THREADS")}
 
 
-def build(bench, lang):
-    out = OUT / bench / lang
+def build(bench, lang, compiler=None):
+    """`compiler` replaces the Wanger compiler; its output goes to a directory of its own."""
+    out = OUT / bench / (lang if compiler is None else "before")
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     cmd, run, artifact = build_cmd(lang, PROGRAMS / bench, out)
     secs = None
+    if compiler:
+        cmd[0] = compiler
     if cmd:
         t = time.perf_counter()
         r = subprocess.run([str(c) for c in cmd], env=env(), capture_output=True, text=True)

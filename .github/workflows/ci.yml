@@ -52,5 +52,4 @@ jobs:
           cargo build --release &
           (cd ../before && cargo build --release) &
           wait
-      - run: WANGER=$PWD/../before/target/release/wanger python3 bench/regress.py --update --baseline ../before.json
-      - run: python3 bench/regress.py --baseline ../before.json
+      - run: python3 bench/regress.py --before ../before/target/release/wanger

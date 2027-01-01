@@ -94,7 +94,8 @@ async I/O are not measured.
 
 `python3 bench/regress.py` compares Wanger's time relative to C++, and binary size, with `bench/baseline.json`
 and fails on more than 25% or 10% growth. The checked-in baseline is from 0.1 and belongs to the machine
-described in `latest.md`; `matmul` exceeds its size limit by one percentage point since 0.2, as explained above. CI instead builds the previous commit's compiler and compares both on the same runner. Gradual
+described in `latest.md`; `matmul` exceeds its size limit by one percentage point since 0.2, as explained above. CI instead builds the previous commit's compiler and alternates between the programs of both
+on the same runner (`--before`). Gradual
 slowdowns below 25% per commit pass CI, so rerun the full benchmarks before a release.
 
 Ergonomics are measured separately by `bench/ergonomics.py`
