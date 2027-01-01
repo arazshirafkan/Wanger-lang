@@ -1,0 +1,67 @@
+# Valid uses of borrows, each one small change away from a conflict. tests/fuzz.rs makes such changes.
+
+struct Team:
+    name: str
+    people: List[str]
+
+enum Shape:
+    Named(label: str)
+    Many(items: List[str])
+
+def add_all(mut to: List[str], other: List[str]):
+    for x in other:
+        to.append(x.clone())
+
+def push_twice(mut to: List[str], s: str):
+    to.append(f"{s}!")
+    to.append(s.clone())
+
+def rename(mut t: Team, s: str):
+    t.name = f"{s} and {s}"
+    t.people.append(s.clone())
+
+def main():
+    xs = ["a1", "b2", "c3"]
+    ys = ["d4"]
+    for x in xs:
+        ys.append(x.clone())
+        print(x)
+    for y in ys:
+        xs.append(y.clone())
+        print(y)
+    add_all(mut xs, ys)
+    push_twice(mut ys, xs[0])
+    push_twice(mut xs, ys[0])
+    for x in xs[1:3]:
+        ys.append(f"{x}{x}")
+        ys = ys.clone()
+        print(x)
+    t = Team("red", ["Ann", "Bo"])
+    u = Team("blue", ["Cy"])
+    rename(mut t, u.name)
+    rename(mut u, t.people[0])
+    for p in t.people:
+        u.people.append(p.clone())
+        u.name = p.clone()
+        print(p)
+    for p in u.people:
+        t.people = [p.clone()]
+        t.name = ""
+        print(p)
+    s = Shape.Many(["x", "y"])
+    r = Shape.Named("z")
+    match s:
+        case Many(items):
+            r = Shape.Named(items[0].clone())
+            print(items)
+        case Named(label):
+            r = Shape.Many([label.clone()])
+            print(label)
+    match r:
+        case Many(items):
+            s = Shape.Many(items.clone())
+            print(items)
+        case Named(label):
+            s = Shape.Named("new")
+            print(label)
+    print(len(xs), len(ys), t, u, s, r)

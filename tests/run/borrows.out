@@ -1,0 +1,20 @@
+a1
+b2
+c3
+d4
+a1
+b2
+c3
+b2
+c3
+Ann
+Bo
+blue
+Cy
+Ann
+Ann
+Bo
+blue
+["x", "y"]
+x
+13 8 Team(name="", people=["blue"]) Team(name="blue", people=["Cy", "Ann", "Ann", "Bo", "blue"]) Named(label="new") Named(label="x")

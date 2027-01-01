@@ -11,7 +11,7 @@ def main():
         out += ","
     print(out)
     print("tab\there \"quoted\" \\ done")
-    path = "/tmp/wanger_test_strings.txt"
+    path = env("TEMP").unwrap_or("/tmp") + "/wanger_test_strings.txt"
     write_file(path, out)
     print(read_file(path) == out)
     print(len(args()))

@@ -148,7 +148,7 @@ fn run(exe: &Path, args: &[&str], input: &str) -> (Option<i32>, String, String) 
 fn examples_pass_their_own_tests() {
     for e in ["wordcount.wr", "sales.wr", "json.wr", "primes.wr", "http.wr"] {
         let o = wanger(if sanitizers() { &["test", "--sanitize", "address"] } else { &["test"] }, &example(e), "4");
-        assert!(o.status.success(), "{e}\n{}", String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success(), "{e}: {}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         assert!(String::from_utf8_lossy(&o.stdout).contains("... ok"), "{e} has no tests");
     }
 }

@@ -68,6 +68,10 @@ impl Target {
             // Put the stack first, so that overflowing it traps instead of overwriting data.
             v.extend(["-Wl,-z,stack-size=8388608", "-Wl,--stack-first"]);
         }
+        if self.os == Os::Windows {
+            // The default is 1 MiB; the other systems give the main thread 8.
+            v.push("-Wl,/STACK:8388608");
+        }
         let mut v: Vec<String> = v.into_iter().map(String::from).collect();
         v.extend(self.triple.iter().map(|t| format!("--target={t}")));
         v.extend(std::env::var("WANGER_SYSROOT").ok().map(|s| format!("--sysroot={s}")));

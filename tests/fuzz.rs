@@ -3,6 +3,12 @@
 //! * `front_end_never_crashes`: mutated programs must yield diagnostics or IR, never a compiler crash.
 //! * `loop_checks_agree`: generated loop programs must behave the same with loop checks decided up
 //!   front (src/ranges.rs) as with every check in place, including what they print before panicking.
+//! * `accepted_programs_are_memory_safe`: valid programs are changed in ways that tend to break
+//!   ownership (other variables, no `.clone()`, `mut` and `own` added or removed, lines moved). Whatever
+//!   the compiler still accepts must run without memory errors or leaks.
+//!
+//! WANGER_FUZZ, WANGER_FUZZ_LOOPS and WANGER_FUZZ_MEMORY set the number of inputs, and WANGER_FUZZ_SEED
+//! the first seed, for longer runs.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,6 +16,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use wanger::codegen::Options;
 use wanger::diag::SourceMap;
+
+fn setting(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
 
 struct Rng(u64);
 impl Rng {
@@ -111,9 +121,9 @@ fn mutate(r: &mut Rng, all: &[String]) -> String {
 fn front_end_never_crashes() {
     let all = sources();
     let bad = Mutex::new(vec![]);
-    let n = std::env::var("WANGER_FUZZ").ok().and_then(|s| s.parse().ok()).unwrap_or(20000);
+    let n = setting("WANGER_FUZZ", 20000);
     parallel(n, |i| {
-        let text = mutate(&mut Rng(i as u64), &all);
+        let text = mutate(&mut Rng((i + setting("WANGER_FUZZ_SEED", 0)) as u64), &all);
         let ok = catch_unwind(AssertUnwindSafe(|| {
             let mut sm = SourceMap::default();
             let read = |p: &Path| if p == Path::new("m.wr") { Ok(text.clone()) } else { Err("no such file".to_string()) };
@@ -191,9 +201,9 @@ fn loop_checks_agree() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let bad = Mutex::new(vec![]);
     let (ends, panics) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let n = std::env::var("WANGER_FUZZ_LOOPS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+    let n = setting("WANGER_FUZZ_LOOPS", 120);
     parallel(n, |i| {
-        let src = loop_program(i as u64);
+        let src = loop_program((i + setting("WANGER_FUZZ_SEED", 0)) as u64);
         let file = dir.join(format!("loop{i}.wr"));
         std::fs::write(&file, &src).unwrap();
         let run = |extra: &[&str]| {
@@ -216,4 +226,129 @@ fn loop_checks_agree() {
     let (e, p) = (ends.into_inner(), panics.into_inner());
     println!("{e} programs finished, {p} panicked");
     assert!(e >= n / 10 && p >= n / 10, "{e} finished, {p} panicked");
+}
+
+/// Identifier tokens of `s` as (start, end).
+fn identifiers(s: &str) -> Vec<(usize, usize)> {
+    let toks = wanger::lexer::lex(s, 0, 0, s.len(), false).unwrap_or_default();
+    toks.iter().filter(|t| matches!(t.0, wanger::lexer::Tok::Ident(_))).map(|t| (t.1.lo as usize, t.1.hi as usize)).collect()
+}
+
+fn disturb_ownership(r: &mut Rng, src: &str) -> String {
+    let mut s = src.to_string();
+    for _ in 0..1 + r.below(2) {
+        let ids = identifiers(&s);
+        if ids.is_empty() {
+            return s;
+        }
+        let (lo, hi) = *r.pick(&ids);
+        // Variables in scope are usually mentioned nearby.
+        let near: Vec<_> = ids.iter().filter(|i| i.0.abs_diff(lo) < 250).collect();
+        let (a, b) = **r.pick(&near);
+        let other = s[a..b].to_string();
+        let hit = |s: &str, what: &str, r: &mut Rng| {
+            let at: Vec<usize> = s.match_indices(what).map(|m| m.0).collect();
+            if at.is_empty() { None } else { Some(*r.pick(&at)) }
+        };
+        match r.below(10) {
+            0..=2 => s.replace_range(lo..hi, &other),
+            3 | 4 => {
+                if let Some(at) = hit(&s, ".clone()", r) {
+                    s.replace_range(at..at + 8, "");
+                }
+            }
+            5 => {
+                let word = *r.pick(&["mut ", "own "]);
+                if let Some(at) = hit(&s, word, r) {
+                    s.replace_range(at..at + 4, if r.below(2) == 0 { "" } else { *r.pick(&["mut ", "own "]) });
+                }
+            }
+            6 => s.insert_str(lo, *r.pick(&["mut ", "own "])),
+            7 => s.insert_str(hi, *r.pick(&["[1:]", "[0]", "[:1]", ".clone()", "?"])),
+            _ => {
+                // copy or move a line, keeping its indentation
+                let mut lines: Vec<&str> = s.lines().collect();
+                let from = r.below(lines.len());
+                let l = if r.below(2) == 0 { lines[from] } else { lines.remove(from) };
+                let near = (from + r.below(9)).saturating_sub(4).min(lines.len());
+                lines.insert(near, l);
+                s = lines.join("\n") + "\n";
+            }
+        }
+    }
+    s
+}
+
+#[test]
+#[cfg(not(windows))]
+fn accepted_programs_are_memory_safe() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    // Programs that touch neither files nor the network. Failed assertions would end them early.
+    let all: Vec<String> = ["borrows", "borrows", "views", "collections", "enums", "generics", "destructors", "ownership", "strings"]
+        .iter()
+        .map(|n| std::fs::read_to_string(root().join(format!("tests/run/{n}.wr"))).unwrap())
+        .map(|t| {
+            let quiet = |l: &str| match l.trim_start().strip_prefix("assert ") {
+                Some(e) => format!("{}print({e})\n", &l[..l.len() - l.trim_start().len()]),
+                None => format!("{l}\n"),
+            };
+            t.replace("range(20000)", "range(300)").lines().map(quiet).collect()
+        })
+        .collect();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let bad = Mutex::new(vec![]);
+    let (tried, ran) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (n, first) = (setting("WANGER_FUZZ_MEMORY", 80), setting("WANGER_FUZZ_SEED", 0));
+    parallel(n, |i| {
+        // Pile up changes, keeping each one that still compiles.
+        let mut r = Rng((first + i) as u64 ^ 0xA11CE);
+        let mut text = r.pick(&all).clone();
+        let mut kept = 0;
+        while kept < 12 {
+            tried.fetch_add(1, Ordering::Relaxed);
+            let next = disturb_ownership(&mut r, &text);
+            let mut sm = SourceMap::default();
+            let read = |p: &Path| if p == Path::new("m.wr") { Ok(next.clone()) } else { Err("no such file".to_string()) };
+            if next != text && wanger::compile(Path::new("m.wr"), &read, &Options::default(), &mut sm).0.is_some() {
+                text = next;
+                kept += 1;
+            }
+        }
+        let (file, exe) = (dir.join(format!("memory{i}.wr")), dir.join(format!("memory{i}")));
+        std::fs::write(&file, &text).unwrap();
+        let b = Command::new(env!("CARGO_BIN_EXE_wanger")).args(["build", "--sanitize", "address", "-o"]).arg(&exe).arg(&file).output().unwrap();
+        if !b.status.success() {
+            bad.lock().unwrap().push(format!("--- {}: accepted, but does not build\n{}", file.display(), String::from_utf8_lossy(&b.stderr)));
+            return;
+        }
+        // Endless loops and runaway lists are legal; stop them.
+        let log = dir.join(format!("memory{i}.log"));
+        let mut c = Command::new(&exe)
+            .env("ASAN_OPTIONS", "hard_rss_limit_mb=500")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while c.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(5) {
+                c.kill().unwrap();
+                c.wait().unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ran.fetch_add(1, Ordering::Relaxed);
+        let err = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+        // Exhausting the stack is not prevented (docs/OWNERSHIP.md).
+        let allowed = err.contains("hard rss limit") || err.contains("stack-overflow");
+        if err.contains("Sanitizer") && !allowed {
+            bad.lock().unwrap().push(format!("--- {}\n{}", file.display(), err.lines().take(25).collect::<Vec<_>>().join("\n")));
+        }
+        let _ = std::fs::remove_file(&exe);
+    });
+    let bad = bad.into_inner().unwrap();
+    println!("{} changes tried, {} programs with 12 accepted changes each run", tried.into_inner(), ran.into_inner());
+    assert!(bad.is_empty(), "{} accepted programs misbehave\n{}", bad.len(), bad[..bad.len().min(4)].join("\n"));
 }
