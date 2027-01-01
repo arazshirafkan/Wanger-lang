@@ -117,13 +117,18 @@ impl<'a> Parser<'a> {
             let st = self.strukt(true)?;
             m.structs.push(st);
             Ok(())
+        } else if matches!(self.peek(), Tok::Ident(n) if n == "interface") {
+            self.pos += 1;
+            let i = self.interface()?;
+            m.interfaces.push(i);
+            Ok(())
         } else if self.is("def") {
-            let f = self.func(false)?;
+            let f = self.func(true)?;
             m.funcs.push(f);
             Ok(())
         } else if self.eat("unsafe") {
             self.expect("extern")?;
-            let f = self.func(true)?;
+            let f = self.func(false)?;
             m.funcs.push(f);
             Ok(())
         } else if self.is("extern") {
@@ -131,19 +136,37 @@ impl<'a> Parser<'a> {
                 .help("the compiler cannot check that the signature matches the C function; `unsafe` marks that promise"))
         } else {
             Err(Diag::error(self.span(), format!("expected a top-level declaration, found {}", describe(self.peek())))
-                .help("top level allows `def`, `struct`, `enum`, `const`, `import`, `unsafe extern def`; put statements in `def main():`"))
+                .help("top level allows `def`, `struct`, `enum`, `interface`, `const`, `import`, `unsafe extern def`; put statements in `def main():`"))
         }
     }
 
-    /// `[T, U]` after a declared name.
-    fn tparams(&mut self) -> R<Vec<String>> {
-        let mut v: Vec<String> = vec![];
+    /// `A + B[int]` after `T:`.
+    fn bounds(&mut self, param: &str, out: &mut Vec<Bound>) -> R<()> {
+        loop {
+            let start = self.span();
+            let iface = self.ty()?;
+            if matches!(iface, TypeExpr::List(_)) {
+                return Err(Diag::error(start.to(self.prev_span()), "`List` is a type, not an interface"));
+            }
+            out.push(Bound { param: param.into(), span: start.to(self.prev_span()), iface });
+            if !self.eat("+") {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `[T: Order, U]` after a declared name.
+    fn tparams(&mut self) -> R<(Vec<String>, Vec<Bound>)> {
+        let (mut v, mut bounds): (Vec<String>, _) = (vec![], vec![]);
         if self.eat("[") {
             let open = self.prev_span();
             while !self.is("]") {
                 let (n, s) = self.ident("a type parameter")?;
                 if v.contains(&n) {
                     return Err(Diag::error(s, format!("type parameter `{n}` is declared twice")));
+                }
+                if self.eat(":") {
+                    self.bounds(&n, &mut bounds)?;
                 }
                 v.push(n);
                 if !self.eat(",") {
@@ -152,7 +175,55 @@ impl<'a> Parser<'a> {
             }
             self.close("]", open)?;
         }
-        Ok(v)
+        Ok((v, bounds))
+    }
+
+    /// `interface Name[T](Parent, ...):` and method signatures, or `pass`.
+    fn interface(&mut self) -> R<Interface> {
+        let (name, span) = self.ident("an interface name")?;
+        let (tparams, bounds) = self.tparams()?;
+        if let Some(b) = bounds.first() {
+            return Err(Diag::error(b.span, "the type parameters of an interface cannot have constraints")
+                .help("state them where the interface is used"));
+        }
+        let mut i = Interface { name, span, tparams, parents: vec![], methods: vec![] };
+        if self.eat("(") {
+            let open = self.prev_span();
+            while !self.is(")") {
+                let start = self.span();
+                let p = self.ty()?;
+                if matches!(p, TypeExpr::List(_)) {
+                    return Err(Diag::error(start.to(self.prev_span()), "`List` is a type, not an interface"));
+                }
+                i.parents.push(p);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.close(")", open)?;
+        }
+        self.expect(":")?;
+        if self.eat("pass") {
+            self.newline()?;
+            return Ok(i);
+        }
+        self.newline()?;
+        if !matches!(self.peek(), Tok::Indent) {
+            return Err(self.unexpected("an indented block").help("use `pass` for an interface without methods of its own"));
+        }
+        self.pos += 1;
+        while !matches!(self.peek(), Tok::Dedent | Tok::Eof) {
+            if self.eat("pass") {
+                self.newline()?;
+            } else if self.is("def") {
+                let f = self.func(false)?;
+                i.methods.push(f);
+            } else {
+                return Err(self.unexpected("a method signature").help("interfaces list methods, e.g. `def area(self) -> float`"));
+            }
+        }
+        self.pos += 1;
+        Ok(i)
     }
 
     fn field(&mut self) -> R<Field> {
@@ -165,17 +236,17 @@ impl<'a> Parser<'a> {
 
     fn strukt(&mut self, is_enum: bool) -> R<Struct> {
         let (name, span) = self.ident(if is_enum { "an enum name" } else { "a struct name" })?;
-        let tparams = self.tparams()?;
+        let (tparams, bounds) = self.tparams()?;
         self.expect(":")?;
         self.newline()?;
         if !matches!(self.peek(), Tok::Indent) {
             return Err(self.unexpected("an indented block"));
         }
         self.pos += 1;
-        let mut s = Struct { name, span, tparams, fields: vec![], variants: is_enum.then(Vec::new), methods: vec![] };
+        let mut s = Struct { name, span, tparams, bounds, fields: vec![], variants: is_enum.then(Vec::new), methods: vec![] };
         while !matches!(self.peek(), Tok::Dedent | Tok::Eof) {
             if self.is("def") {
-                let f = self.func(false)?;
+                let f = self.func(true)?;
                 s.methods.push(f);
             } else if let Some(vs) = &mut s.variants {
                 let (n, sp) = self.ident("a variant or method")?;
@@ -202,10 +273,11 @@ impl<'a> Parser<'a> {
         Ok(s)
     }
 
-    fn func(&mut self, is_extern: bool) -> R<Func> {
+    /// Without `has_body`: an extern function or a signature in an interface.
+    fn func(&mut self, has_body: bool) -> R<Func> {
         self.expect("def")?;
         let (name, span) = self.ident("a function name")?;
-        let tparams = self.tparams()?;
+        let (tparams, mut bounds) = self.tparams()?;
         self.expect("(")?;
         let mut params = vec![];
         while !self.is(")") {
@@ -232,13 +304,27 @@ impl<'a> Parser<'a> {
         }
         self.expect(")")?;
         let ret = if self.eat("->") { Some(self.ty()?) } else { None };
-        let body = if is_extern {
+        if matches!(self.peek(), Tok::Ident(n) if n == "where") {
+            self.pos += 1;
+            loop {
+                let (n, _) = self.ident("a type parameter")?;
+                self.expect(":")?;
+                self.bounds(&n, &mut bounds)?;
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        let body = if !has_body {
+            if self.is(":") {
+                return Err(Diag::error(self.span(), "this declaration cannot have a body").help("it only states the signature; end the line here"));
+            }
             self.newline()?;
             None
         } else {
             Some(self.block()?)
         };
-        Ok(Func { name, span, tparams, params, ret, body })
+        Ok(Func { name, span, tparams, bounds, params, ret, body })
     }
 
     fn ty(&mut self) -> R<TypeExpr> {

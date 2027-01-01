@@ -1,0 +1,33 @@
+#! error[E09]: `Pair[Box[Box[No]], int]` does not satisfy `Deep`, which `run` requires
+#! constraint_cycle.wr:32:11
+#! why: its method `go` needs `Box[Box[No]]` to satisfy `Deep`, but its method `go` needs `Box[No]` to satisfy `Deep`, but its method `go` needs `No` to satisfy `Deep`, but it has no method `go`
+#! help: add `def go(self) -> int:` to `No`
+#! error[E09]: `Box[No]` does not satisfy `Deep`, which `run` requires
+#! constraint_cycle.wr:33:11
+#! why: its method `go` needs `No` to satisfy `Deep`, but it has no method `go`
+#! 2 errors found
+interface Deep:
+    def go(self) -> int
+
+struct Box[T]:
+    v: T
+
+    def go(self) -> int where T: Deep:
+        return self.v.go()
+
+struct Pair[T, U]:
+    a: T
+    b: U
+
+    def go(self) -> int where T: Deep, U: Deep:
+        return self.a.go() + self.b.go()
+
+struct No:
+    x: int
+
+def run[T: Deep](x: T) -> int:
+    return x.go()
+
+def main():
+    print(run(Pair(Box(Box(No(1))), 2)))
+    print(run(Box(No(1))))

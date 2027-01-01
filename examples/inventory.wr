@@ -1,0 +1,97 @@
+# Constrained generics with types of your own: one report and one lookup table for anything that qualifies.
+interface Item:
+    def name(self) -> str
+    def value(self) -> int      # in cents
+
+# What a key must be able to do.
+interface Key(Hash, Order, Clone): pass
+
+struct Book:
+    title: str
+    cents: int
+    copies: int
+
+    def name(self) -> str:
+        return self.title.clone()
+
+    def value(self) -> int:
+        return self.cents * self.copies
+
+    # Books are ordered by what they are worth, which also gives them `Order`.
+    def less(self, other: Book) -> bool:
+        return self.value() < other.value()
+
+struct Tool:
+    label: str
+    cents: int
+
+    def name(self) -> str:
+        return self.label.clone()
+
+    def value(self) -> int:
+        return self.cents
+
+# Values grouped by key. `V` can be anything; only methods that copy it ask for more.
+struct Groups[K: Key, V]:
+    rows: Dict[K, List[V]] = Dict()
+
+    def add(mut self, key: K, value: V) where V: Clone:
+        group = self.rows.get_or(key, [])
+        group.append(value.clone())
+        self.rows[key.clone()] = group
+
+    def sorted_keys(self) -> List[K]:
+        keys = self.rows.keys()
+        keys.sort()
+        return keys
+
+def total[T: Item](items: List[T]) -> int:
+    sum = 0
+    for x in items:
+        sum += x.value()
+    return sum
+
+def report[T: Item](title: str, items: List[T]):
+    print(f"{title}:")
+    for x in items:
+        print(f"  {x.name()} {float(x.value()) / 100:.2f}")
+    print(f"  total {float(total(items)) / 100:.2f}")
+
+def largest[T: Order + Clone](xs: List[T]) -> Option[T]:
+    if len(xs) == 0:
+        return None
+    best = 0
+    for i in range(1, len(xs)):
+        if xs[best] < xs[i]:
+            best = i
+    return Some(xs[best].clone())
+
+def library() -> List[Book]:
+    return [Book("Ada", 1250, 2), Book("Logic", 999, 1), Book("Zen", 2000, 3)]
+
+def test_largest():
+    assert largest(library()).unwrap().title == "Zen"
+    assert largest([3, 9, 2]) == Some(9)
+    assert largest(["b", "a"]) == Some("b")
+
+def test_groups():
+    groups: Groups[str, int] = Groups()
+    groups.add("odd", 1)
+    groups.add("even", 2)
+    groups.add("odd", 3)
+    assert groups.sorted_keys() == ["even", "odd"]
+    assert groups.rows["odd"] == [1, 3]
+
+def main():
+    books = library()
+    report("Books", books)
+    report("Tools", [Tool("hammer", 1500), Tool("saw", 2250)])
+    match largest(books):
+        case Some(b):
+            print("most valuable:", b.name())
+        case None:
+            pass
+    by_initial: Groups[byte, Book] = Groups()
+    for b in books:
+        by_initial.add(b.title[0], b)
+    print("initials:", len(by_initial.sorted_keys()))

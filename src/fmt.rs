@@ -37,6 +37,7 @@ fn tokens(src: &str) -> Result<Vec<Token<'_>>, Diag> {
 
 /// Position inside the innermost open bracket.
 struct Open {
+    /// An index or slice, where `:` has no space after it.
     square: bool,
     /// A `:` was seen since the last comma: `x: int = 3` rather than `x=3`.
     typed: bool,
@@ -102,7 +103,11 @@ pub fn format(src: &str) -> Result<String, Diag> {
             }
             out.push_str(t.text);
             match t.text {
-                "(" | "[" => open.push(Open { square: t.text == "[", typed: false }),
+                "(" | "[" => {
+                    // `def f[T: Order](...)` declares type parameters.
+                    let declares = i == 2 && matches!(here[0].text, "def" | "struct" | "enum" | "interface");
+                    open.push(Open { square: t.text == "[" && !declares, typed: false })
+                }
                 ")" | "]" => {
                     open.pop();
                 }

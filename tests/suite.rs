@@ -163,11 +163,17 @@ fn run(exe: &Path, args: &[&str], input: &str) -> (Option<i32>, String, String) 
 
 #[test]
 fn examples_pass_their_own_tests() {
-    for e in ["wordcount.wr", "sales.wr", "json.wr", "primes.wr", "http.wr"] {
+    for e in ["wordcount.wr", "sales.wr", "json.wr", "primes.wr", "http.wr", "inventory.wr"] {
         let o = wanger(if sanitizers() { &["test", "--sanitize", "address"] } else { &["test"] }, &example(e), "4");
         assert!(o.status.success(), "{e}: {}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         assert!(String::from_utf8_lossy(&o.stdout).contains("... ok"), "{e} has no tests");
     }
+}
+#[test]
+fn example_inventory() {
+    let (code, out, err) = run(&build_example("inventory.wr"), &[], "");
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(out.contains("  total 94.99\n") && out.ends_with("most valuable: Zen\ninitials: 3\n"), "{out}");
 }
 #[test]
 fn example_wordcount() {
@@ -266,11 +272,11 @@ fn formatter() {
 fn every_error_code_is_explained() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut codes = vec![];
-    for f in ["borrowck.rs", "parallel.rs", "check/mod.rs", "check/call.rs", "check/decl.rs"] {
+    for f in ["borrowck.rs", "parallel.rs", "check/mod.rs", "check/call.rs", "check/decl.rs", "check/constraint.rs"] {
         let text = std::fs::read_to_string(root.join(f)).unwrap();
         codes.extend(text.split(".code(\"").skip(1).map(|s| s[..3].to_string()));
     }
-    assert!(codes.len() >= 8, "{codes:?}");
+    assert!(codes.len() >= 9, "{codes:?}");
     codes.iter().for_each(|c| assert!(wanger::explain::text(c).is_some(), "{c}"));
 }
 
@@ -278,8 +284,23 @@ fn every_error_code_is_explained() {
 #[test]
 fn documentation_examples_run() {
     let mut n = 0;
-    for doc in ["LANGUAGE.md", "OWNERSHIP.md", "DESIGN.md", "PERFORMANCE.md", "TESTING.md"] {
-        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs").join(doc)).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut docs = vec![root.join("README.md"), root.join("SPECIFICATION.md")];
+    docs.extend(std::fs::read_dir(root.join("docs")).unwrap().map(|e| e.unwrap().path()));
+    for doc in docs.iter().filter(|d| d.extension().is_some_and(|e| e == "md")) {
+        let text = std::fs::read_to_string(doc).unwrap().replace("\r\n", "\n");
+        let doc = doc.display();
+        // ```python invalid E09: must be rejected with that text in the message.
+        for block in text.split("```python invalid ").skip(1).filter_map(|b| b.split("```").next()) {
+            n += 1;
+            let (want, code) = block.split_once('\n').unwrap();
+            let f = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("doc{n}.wr"));
+            std::fs::write(&f, code).unwrap();
+            let o = wanger(&["check"], &f, "4");
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.code() == Some(1) && err.contains(want), "{doc}: {block}\n{err}");
+            assert_eq!(wanger::fmt::format(code).ok().unwrap(), code);
+        }
         for block in text.split("```python\n").skip(1).filter_map(|b| b.split("```").next()).filter(|b| b.contains("def main()")) {
             n += 1;
             let f = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("doc{n}.wr"));
@@ -289,7 +310,7 @@ fn documentation_examples_run() {
             assert_eq!(wanger::fmt::format(block).ok().unwrap(), block);
         }
     }
-    assert!(n >= 4);
+    assert!(n >= 16, "{n}");
 }
 
 /// Mistakes on the command line give a message, not a crash.
@@ -303,4 +324,45 @@ fn unusable_input_is_reported() {
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(o.status.code() == Some(1) && err.starts_with("error: ") && err.contains(msg), "{file}: {}\n{err}", o.status);
     }
+}
+
+/// The constraints stated in the standard library are all its bodies rely on.
+#[test]
+fn standard_library_definitions() {
+    let opt = wanger::codegen::Options { check_std: true, ..Default::default() };
+    let mut sm = wanger::diag::SourceMap::default();
+    let (ir, ds) = wanger::compile(Path::new("m.wr"), &|_| Ok("def main(): pass\n".into()), &opt, &mut sm);
+    assert!(ir.is_some(), "{}", ds.iter().map(|d| d.render(&sm)).collect::<String>());
+}
+
+/// Work and output grow with the size of the program, not with the number of paths through its types or
+/// interfaces. The old compiler needed 2^22 steps for the first program.
+#[test]
+fn generic_programs_compile_in_linear_time() {
+    let nested = |n: usize| {
+        let mut s = "struct Pair[A, B]:\n    a: List[A]\n    b: List[B]\n\n".to_string();
+        for i in 0..n {
+            s += &format!("def f{i}[T](x: T) -> int:\n    return f{}(Pair([x.clone()], [x.clone()]))\n\n", i + 1);
+        }
+        s + &format!("def f{n}[T](x: T) -> int:\n    return 1\n\ndef main():\n    print(f0(1))\n")
+    };
+    let diamonds = |n: usize| {
+        let mut s = "interface I0:\n    def go(self) -> int\n\ninterface I1(I0): pass\n\n".to_string();
+        for i in 2..n {
+            s += &format!("interface I{i}(I{}, I{}): pass\n\n", i - 1, i - 2);
+        }
+        s + &format!("struct W[T]:\n    a: List[T]\n\n    def go(self) -> int where T: I{0}:\n        return self.a[0].go()\n\n\
+            struct L:\n    v: int\n\n    def go(self) -> int:\n        return 1\n\n\
+            def f[T: I{0}](x: T) -> int:\n    return x.go()\n\ndef main():\n    print(f(W([W([W([L(1)])])])))\n", n - 1)
+    };
+    let size = |text: String| {
+        let mut sm = wanger::diag::SourceMap::default();
+        let (ir, ds) = wanger::compile(Path::new("m.wr"), &|_| Ok(text.clone()), &Default::default(), &mut sm);
+        ir.unwrap_or_else(|| panic!("{}", ds[0].render(&sm))).len()
+    };
+    let start = std::time::Instant::now();
+    let (small, large) = (size(nested(11)), size(nested(22)));
+    assert!(large < 3 * small, "{small} {large}");
+    size(diamonds(60));
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }

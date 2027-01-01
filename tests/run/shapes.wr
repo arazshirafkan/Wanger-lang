@@ -1,0 +1,31 @@
+# Also imported by constraints_modules.wr.
+interface Shape:
+    def area(self) -> float
+    def grow(mut self, by: float)
+
+interface Named:
+    def name(self) -> str
+
+interface Labeled(Shape, Named): pass
+
+def label[T: Labeled](x: T) -> str:
+    return f"{x.name()} of {x.area()}"
+
+def grown[T: Shape](own x: T) -> T:
+    x.grow(1.0)
+    return x
+
+struct Disc:
+    r: float
+
+    def area(self) -> float:
+        return 3.0 * self.r * self.r
+
+    def grow(mut self, by: float):
+        self.r += by
+
+    def name(self) -> str:
+        return "disc"
+
+def main():
+    print(label(grown(Disc(1.0))))

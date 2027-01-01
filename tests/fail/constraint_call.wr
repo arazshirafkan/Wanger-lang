@@ -1,0 +1,82 @@
+#! error[E09]: `Dot` does not satisfy `Shape`, which `show` requires
+#! constraint_call.wr:74:11
+#! why: it has no method `area`
+#! help: add `def area(self) -> float:` to `Dot`
+#! error[E09]: `int` does not satisfy `Shape`, which `show` requires
+#! constraint_call.wr:75:11
+#! why: it is a built-in type, which has no method `area` that an interface could use
+#! help: wrap it in a struct with `def area(self) -> float:`
+#! error[E09]: `Wrong` does not satisfy `Shape`, which `show` requires
+#! constraint_call.wr:76:11
+#! why: its method `area` is `def area(mut self) -> float`
+#! help: the interface needs `def area(self) -> float`
+#! error[E09]: `Other` does not satisfy `Shape`, which `show` requires
+#! constraint_call.wr:77:11
+#! why: its method `area` is `def area(self) -> int`
+#! constraint_call.wr:78:11
+#! error[E09]: `Cube` does not satisfy `Order`, which `both` requires
+#! constraint_call.wr:79:11
+#! why: it has no method `less`
+#! help: add `def less(self, other: Cube) -> bool:` to `Cube`
+#! error[E09]: `Cube` does not satisfy `Solid`, which `weigh` requires
+#! constraint_call.wr:80:11
+#! why: it has no method `volume`
+#! help: add `def volume(self) -> float:` to `Cube`
+#! error[E09]: `str` does not satisfy `Number`, which `sum` requires
+#! constraint_call.wr:81:11
+#! why: only `int` and `float` do
+#! error[E09]: `List[Cube]` does not satisfy `Shape`, which `show` requires
+#! constraint_call.wr:82:11
+#! 9 errors found
+interface Shape:
+    def area(self) -> float
+
+interface Solid(Shape):
+    def volume(self) -> float
+
+struct Dot:
+    x: int
+
+struct Cube:
+    side: float
+
+    def area(self) -> float:
+        return 6.0 * self.side * self.side
+
+struct Wrong:
+    x: int
+
+    def area(mut self) -> float:
+        return 1.0
+
+struct Other:
+    x: int
+
+    def area(self) -> int:
+        return 1
+
+def show[T: Shape](x: T) -> float:
+    return x.area()
+
+def both[T: Shape + Order + Clone](x: T) -> float:
+    return x.area()
+
+def weigh[T: Solid](x: T) -> float:
+    return x.area() * x.volume()
+
+def sum[T: Number](xs: List[T]) -> T:
+    t: T = 0
+    for x in xs:
+        t += x
+    return t
+
+def main():
+    print(show(Dot(1)))
+    print(show(3))
+    print(show(Wrong(1)))
+    print(show(Other(1)))
+    print(show[Dot](Dot(1)))
+    print(both(Cube(1.0)))
+    print(weigh(Cube(1.0)))
+    print(sum(["a"]))
+    print(show([Cube(1.0)]))

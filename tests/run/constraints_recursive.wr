@@ -1,0 +1,118 @@
+interface Eval:
+    def eval(self) -> int
+
+enum Expr:
+    Num(v: int)
+    Add(parts: List[Expr])
+
+    def eval(self) -> int:
+        match self:
+            case Num(v):
+                return v
+            case Add(parts):
+                return total(parts)
+
+def total[T: Eval](xs: List[T]) -> int:
+    t = 0
+    for x in xs:
+        t += x.eval()
+    return t
+
+# Two types that refer to each other.
+interface Chain[T]:
+    def step(self, other: T) -> T
+
+struct L:
+    v: int
+
+    def step(self, other: R) -> R:
+        return R(self.v + other.v)
+
+struct R:
+    v: int
+
+    def step(self, other: L) -> L:
+        return L(self.v * other.v)
+
+def ping[A: Chain[B], B: Chain[A]](a: A, b: B, n: int) -> A:
+    if n == 0:
+        return b.step(a)
+    return ping(b.step(a), a.step(b), n - 1)
+
+# The signature of the interface needs the interface.
+interface Grow:
+    def grow(self) -> Wrap[Self]
+
+struct Wrap[T: Grow]:
+    v: T
+
+    def grow(self) -> Wrap[Wrap[T]]:
+        return Wrap(self.v.grow())
+
+struct A:
+    x: int
+
+    def grow(self) -> Wrap[A]:
+        return Wrap(A(self.x + 1))
+
+def twice[T: Grow](x: T) -> Wrap[Wrap[T]]:
+    return x.grow().grow()
+
+enum Tree[T: Order + Clone]:
+    Leaf
+    Node(left: List[Tree[T]], value: T, right: List[Tree[T]])
+
+    def insert(self, x: T) -> Tree[T]:
+        match self:
+            case Leaf:
+                return Tree.Node([], x.clone(), [])
+            case Node(left, value, right):
+                if x < value:
+                    return Tree.Node([grow(left, x)], value.clone(), right.clone())
+                return Tree.Node(left.clone(), value.clone(), [grow(right, x)])
+
+    def walk(self, mut out: List[T]):
+        match self:
+            case Leaf:
+                pass
+            case Node(left, value, right):
+                for l in left:
+                    l.walk(mut out)
+                out.append(value.clone())
+                for r in right:
+                    r.walk(mut out)
+
+def grow[T: Order + Clone](kids: List[Tree[T]], x: T) -> Tree[T]:
+    if len(kids) == 0:
+        empty: Tree[T] = Tree.Leaf
+        return empty.insert(x)
+    return kids[0].insert(x)
+
+# `Copy` allows using a value twice, and explicit type arguments are checked too.
+def pair[T: Copy](x: T) -> List[T]:
+    return [x, x]
+
+struct Failure:
+    text: str
+
+    def context(own self, message: str) -> Failure:
+        return Failure(f"{message}: {self.text}")
+
+def risky() -> Result[int, Failure]:
+    return Err(Failure("no file"))
+
+def main():
+    print(total([Expr.Num(1), Expr.Add([Expr.Num(2), Expr.Num(3)])]))
+    print(ping(L(1), R(2), 3))
+    print(twice(A(1)))
+    t: Tree[str] = Tree.Leaf
+    for w in ["m", "c", "x", "a"]:
+        t = t.insert(w)
+    out: List[str] = []
+    t.walk(mut out)
+    print(out, pair(3), pair[float](0.5))
+    match risky().context("loading"):
+        case Ok(v):
+            print(v)
+        case Err(e):
+            print(e.text)

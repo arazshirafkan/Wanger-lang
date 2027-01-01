@@ -116,6 +116,8 @@ enum Helper {
 
 #[derive(Default, Clone)]
 pub struct Options {
+    /// Also verify the constrained definitions of the standard library.
+    pub check_std: bool,
     pub sanitize: Option<String>,
     /// Call the `test_*` functions instead of `main`.
     pub tests: bool,
@@ -461,7 +463,7 @@ impl<'a> Gen<'a> {
         self.stmts(&f.body);
         self.pop();
         self.ins(if f.ret == Ty::Unit { "ret void" } else { "unreachable" });
-        self.finish(&format!("define internal {} @\"{}\"({}) #0", lty(&f.ret), fn_name(&f.name), ps.join(", ")));
+        self.finish(&format!("define internal {} @\"{}\"({}) #0", lty(&f.ret), fn_name(&f.name, id), ps.join(", ")));
     }
 
     fn entry(&mut self) {
@@ -471,18 +473,18 @@ impl<'a> Gen<'a> {
                 let name = &self.p.sigs[t].name;
                 let c = self.cstr(name.as_bytes());
                 self.ins(format!("call void @wr_test_begin(ptr {c})"));
-                self.ins(format!("call void @\"{}\"()", fn_name(name)));
+                self.ins(format!("call void @\"{}\"()", fn_name(name, t)));
                 self.ins("call void @wr_test_ok()");
             }
         } else if let Some(r) = self.p.report {
             let t = self.p.sigs[r].params[0].2.clone();
             self.push();
-            let v = self.def(format!("call {} @\"{}\"()", lty(&t), fn_name("main")));
+            let v = self.def(format!("call {} @\"{}\"()", lty(&t), fn_name("main", 0)));
             let p = self.temp(&v, &t);
-            self.ins(format!("call void @\"{}\"(ptr {p})", fn_name(&self.p.sigs[r].name)));
+            self.ins(format!("call void @\"{}\"(ptr {p})", fn_name(&self.p.sigs[r].name, r)));
             self.pop();
         } else {
-            self.ins(format!("call void @\"{}\"()", fn_name("main")));
+            self.ins(format!("call void @\"{}\"()", fn_name("main", 0)));
         }
         self.ins("ret void");
         self.finish("define void @wr_main() #0");
@@ -682,7 +684,7 @@ impl<'a> Gen<'a> {
                     }
                     Ty::Struct(s) => {
                         if let Some(d) = self.p.structs[*s].drop {
-                            self.ins(format!("call void @\"{}\"(ptr %p)", fn_name(&self.p.sigs[d].name)));
+                            self.ins(format!("call void @\"{}\"(ptr %p)", fn_name(&self.p.sigs[d].name, d)));
                         }
                         if self.p.structs[*s].variants.is_some() {
                             self.switch(*s, "%p", &mut |g, k| {
@@ -1729,7 +1731,7 @@ impl<'a> Gen<'a> {
             Kind::Call { func, args, recv_last } => {
                 let vals = self.args(args, *recv_last);
                 let sig = &self.p.sigs[*func];
-                let (mut ps, name) = (vec![], if sig.is_extern { sig.name.rsplit('.').next().unwrap().to_string() } else { format!("\"{}\"", fn_name(&sig.name)) });
+                let (mut ps, name) = (vec![], if sig.is_extern { sig.name.rsplit('.').next().unwrap().to_string() } else { format!("\"{}\"", fn_name(&sig.name, *func)) });
                 for (v, (_, conv, t)) in vals.iter().zip(&sig.params) {
                     let by_ref = *conv == Conv::Mut || (*conv == Conv::Borrow && !t.is_scalar());
                     ps.push(if by_ref { format!("ptr {v}") } else if sig.is_extern { format!("{} {v}", abi(t)) } else { format!("{} {v}", lty(t)) });
@@ -1965,8 +1967,9 @@ impl<'a> Gen<'a> {
     }
 }
 
-fn fn_name(n: &str) -> String {
-    format!("wr.fn.{n}")
+fn fn_name(n: &str, id: usize) -> String {
+    // Abbreviated names of deeply nested types are not unique.
+    if n.contains("...") { format!("wr.fn.{n}.{id}") } else { format!("wr.fn.{n}") }
 }
 
 fn has_try(e: &Expr) -> bool {

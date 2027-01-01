@@ -1,0 +1,76 @@
+interface Shape:
+    def area(self) -> float
+    def name(self) -> str
+
+interface Key(Hash, Order): pass
+
+interface Into[U]:
+    def convert(self) -> U
+
+struct Square:
+    side: float
+
+    def area(self) -> float:
+        return self.side * self.side
+
+    def name(self) -> str:
+        return "square"
+
+    def less(self, other: Square) -> bool:
+        return self.side < other.side
+
+    def convert(self) -> str:
+        return f"[{self.side}]"
+
+struct Sorted[T: Order]:
+    items: List[T] = []
+
+    def add(mut self, own x: T):
+        self.items.append(x)
+        self.items.sort()
+
+    def first(self) -> Option[T] where T: Clone:
+        if len(self.items) == 0:
+            return None
+        return Some(self.items[0].clone())
+
+def total[T: Shape](xs: List[T]) -> float:
+    t = 0.0
+    for x in xs:
+        t += x.area()
+    return t
+
+def largest[T: Order + Clone](xs: List[T]) -> T:
+    best = 0
+    for i in range(1, len(xs)):
+        if xs[best] < xs[i]:
+            best = i
+    return xs[best].clone()
+
+def convert_all[T: Into[U], U](xs: List[T]) -> List[U]:
+    return [x.convert() for x in xs]
+
+def sum[T: Number](xs: List[T]) -> T:
+    t: T = 0
+    for x in xs:
+        t += 2 * x - x
+    parallel for i in range(3):
+        t += xs[i]
+    return max(t, 0)
+
+def tally[K: Key + Clone](xs: List[K]) -> List[K]:
+    d: Dict[K, int] = Dict()
+    for x in xs:
+        d[x.clone()] = d.get_or(x, 0) + 1
+    ks = d.keys()
+    ks.sort()
+    return ks
+
+def main():
+    sq = [Square(2.0), Square(3.0)]
+    print(total(sq), largest(sq), largest([3, 1]), convert_all(sq))
+    print(sum([1, 2, 3]), sum([0.5, 1.5, 2.5]), tally(["b", "a", "b"]))
+    s: Sorted[int] = Sorted()
+    s.add(3)
+    s.add(1)
+    print(s.first(), s)

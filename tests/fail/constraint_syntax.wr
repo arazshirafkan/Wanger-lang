@@ -1,0 +1,5 @@
+#! error: `List` is a type, not an interface
+#! constraint_syntax.wr:4:10
+#! 1 error found
+def h[T: List[int]](x: T) -> int:
+    return 1

@@ -10,7 +10,9 @@
 | LTO, PGO, CPU-specific builds | Done |
 | SIMD | Partial: explicit `float4`; loops whose checks depend linearly on the loop variable are auto-vectorized |
 | Recoverable errors, enums, `match` | Done |
-| Generics | Done, specialized per use. No way to state requirements on type parameters |
+| Generics | Done, specialized per use |
+| Constraints on type parameters | Done: structural interfaces, checked at the call and at the definition. No interface values, default methods or methods for built-in types |
+| Language specification | Done: [SPECIFICATION.md](../SPECIFICATION.md), examples tested |
 | Multithreading | Partial: data-race-free `parallel for`. No tasks, channels or locks |
 | Type inference, diagnostics | Done within functions; signatures are explicit |
 | Project tools | Partial: `new`, `run`, `build`, `check`, `test`, `fmt`, `explain`, local imports. No packages |
@@ -21,15 +23,18 @@
 
 # Next, in order
 
-1. **Requirements on type parameters**, so that errors in generic code point at the caller, not into the
-   standard library.
-2. **C interop for strings and buffers** through borrowed pointers that only live for the call.
-3. **Structured concurrency and async.** Intended direction: tasks belong to a scope that cannot exit
-   before they finish, so second-class borrows can be passed to tasks safely. `async` functions would compile
-   to state machines without a heap allocation per call.
-4. **Tooling**: debug info, language server, packages with a lock file.
-5. **Faster dev builds** with a non-optimizing backend.
-6. **TLS**, needed for any real use of HTTP.
+None of these has been started.
+
+- **A. C interop for strings and buffers**, through borrowed pointers that only live for the call.
+- **B. Structured concurrency and async/await.** Intended direction: tasks belong to a scope that cannot exit
+  before they finish, so second-class borrows can be passed to tasks safely. `async` functions would compile
+  to state machines without a heap allocation per call.
+- **C. Debug information and debugger integration.**
+- **D. Package manager and reproducible dependency resolution**, with a lock file.
+- **E. TLS and secure networking**, needed for any real use of HTTP.
+
+Smaller, without a fixed place: default methods in interfaces, a language server, and faster dev builds with a
+non-optimizing backend.
 
 # Platforms
 

@@ -118,6 +118,25 @@ pub struct Arm {
     pub body: Vec<Stmt>,
 }
 
+/// `param: constraint` in `[...]` or after `where`.
+#[derive(Clone, Debug)]
+pub struct Bound {
+    pub param: String,
+    pub span: Span,
+    /// An interface, with type arguments if it has parameters.
+    pub iface: TypeExpr,
+}
+
+#[derive(Clone, Debug)]
+pub struct Interface {
+    pub name: String,
+    pub span: Span,
+    pub tparams: Vec<String>,
+    pub parents: Vec<TypeExpr>,
+    /// Signatures; `body` is always `None`.
+    pub methods: Vec<Func>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Param {
     pub name: String,
@@ -132,9 +151,11 @@ pub struct Func {
     pub name: String,
     pub span: Span,
     pub tparams: Vec<String>,
+    /// Constraints on `tparams` or, in a method, on the type parameters of its type.
+    pub bounds: Vec<Bound>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
-    /// `None` for `unsafe extern def`.
+    /// `None` for `unsafe extern def` and in interfaces.
     pub body: Option<Vec<Stmt>>,
 }
 
@@ -152,6 +173,7 @@ pub struct Struct {
     pub name: String,
     pub span: Span,
     pub tparams: Vec<String>,
+    pub bounds: Vec<Bound>,
     pub fields: Vec<Field>,
     pub variants: Option<Vec<(String, Span, Vec<Field>)>>,
     pub methods: Vec<Func>,
@@ -164,5 +186,6 @@ pub struct Module {
     pub imports: Vec<(String, Span)>,
     pub funcs: Vec<Func>,
     pub structs: Vec<Struct>,
+    pub interfaces: Vec<Interface>,
     pub consts: Vec<(String, Span, Expr)>,
 }

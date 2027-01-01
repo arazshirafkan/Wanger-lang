@@ -1,0 +1,10 @@
+#! error: this declaration cannot have a body
+#! interface_syntax.wr:6:28
+#! help: it only states the signature; end the line here
+#! 1 error found
+interface Shape:
+    def area(self) -> float:
+        return 1.0
+
+def main():
+    print(1)

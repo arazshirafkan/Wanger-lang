@@ -31,7 +31,8 @@ fn accesses(var: LocalId, first: LocalId, body: &[Stmt]) -> Vec<Access> {
     let mut sums: HashSet<*const Place> = HashSet::new();
     each_stmt(body, &mut |s| {
         if let StmtKind::Aug(p, BinOp::Add, _) = &s.kind {
-            if p.proj.is_empty() && matches!(p.ty(), Ty::Int | Ty::Float) {
+            // The only structs with `+=` are type parameters with the constraint `Number`.
+            if p.proj.is_empty() && matches!(p.ty(), Ty::Int | Ty::Float | Ty::Struct(_)) {
                 sums.insert(p);
             }
         }

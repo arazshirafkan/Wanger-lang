@@ -1,0 +1,56 @@
+import shapes
+
+# Conforms to interfaces of another module without mentioning them.
+struct Box:
+    w: float
+    h: float
+
+    def area(self) -> float:
+        return self.w * self.h
+
+    def grow(mut self, by: float):
+        self.w += by
+        self.h += by
+
+    def name(self) -> str:
+        return "box"
+
+interface Sized(shapes.Shape):
+    def sides(self) -> int
+
+struct Pen[T: shapes.Shape]:
+    shape: T
+
+    # Exists only if the content has a name.
+    def title(self) -> str where T: shapes.Named:
+        return self.shape.name()
+
+    def area(self) -> float:
+        return self.shape.area()
+
+struct Anonymous:
+    a: float
+
+    def area(self) -> float:
+        return self.a
+
+    def grow(mut self, by: float):
+        self.a += by
+
+# User declarations take precedence over the built-in constraints.
+interface Number:
+    def value(self) -> int
+
+struct Digit:
+    d: int
+
+    def value(self) -> int:
+        return self.d
+
+def value[T: Number](x: T) -> int:
+    return x.value()
+
+def main():
+    print(shapes.label(Box(2.0, 3.0)), shapes.label(shapes.grown(Box(2.0, 3.0))))
+    print(shapes.label(shapes.Disc(2.0)), Pen(shapes.Disc(1.0)).title())
+    print(Pen(Anonymous(4.0)).area(), value(Digit(7)))

@@ -80,7 +80,7 @@ fn mutate(r: &mut Rng, all: &[String]) -> String {
     let mut s: Vec<u8> = r.pick(all).clone().into_bytes();
     const BITS: &[&str] = &[
         "(", ")", "[", "]", ":", ",", "\n", "\n    ", "    ", "\"", "f\"{", "}", "mut ", "own ", "match ", "case ", "None", "Some(", "?",
-        "..", "-", "9223372036854775807", "0", "def ", "struct ", "enum ", "[T]", "return ", "for x in ", "parallel for i in range(3):\n",
+        "..", "-", "9223372036854775807", "0", "def ", "struct ", "enum ", "[T]", "[T: Order]", ": Clone", " + Hash", " where T: ", "interface ", "Self", "return ", "for x in ", "parallel for i in range(3):\n",
         "\u{e9}", "\0", "\t", "#", "_", "xs", "self", "1e999", " in ", " not ", "List[", "Dict[", "drop", "=", "==", "+=",
     ];
     for _ in 0..1 + r.below(6) {
@@ -143,6 +143,179 @@ fn front_end_never_crashes() {
     });
     let bad = bad.into_inner().unwrap();
     assert!(bad.is_empty(), "{} inputs crash the compiler\n{}", bad.len(), bad[..bad.len().min(3)].join("\n"));
+}
+
+/// Random interfaces and types, with calls for which a small model knows whether the constraints hold.
+/// Exactly the calls that violate them must be reported, at the call and nowhere else.
+#[test]
+fn constraints_agree_with_a_model() {
+    let bad = Mutex::new(vec![]);
+    parallel(setting("WANGER_FUZZ_CONSTRAINTS", 1500), |i| {
+        let r = &mut Rng((i + setting("WANGER_FUZZ_SEED", 0)) as u64 ^ 0x5eed);
+        let types = ["int", "str", "float"];
+        let value = |t: usize| ["1", "\"a\"", "1.0"][t];
+        // Methods `m0..m3`; a set maps each to the index of its result type.
+        type Set = [Option<usize>; 4];
+        let random = |r: &mut Rng, one_in: usize| -> Set { std::array::from_fn(|k| (r.below(one_in) == 0).then(|| if r.below(8) == 0 { r.below(3) } else { k % 3 })) };
+        let (mut src, mut ifaces) = (String::new(), vec![]);
+        for k in 0..5 {
+            // Inherit first; methods of its own only where that cannot conflict.
+            let (mut all, mut parents, mut clash): (Set, Vec<String>, bool) = ([None; 4], vec![], false);
+            for p in 0..k {
+                let (s, _): &(Set, bool) = &ifaces[p];
+                if r.below(3) == 0 {
+                    clash |= (0..4).any(|m| all[m].is_some() && s[m].is_some() && all[m] != s[m]);
+                    if !clash {
+                        (0..4).for_each(|m| all[m] = all[m].or(s[m]));
+                        parents.push(format!("I{p}"));
+                    }
+                    clash = false;
+                }
+            }
+            let order = r.below(4) == 0;
+            let order = order || parents.iter().any(|p| ifaces[p[1..].parse::<usize>().unwrap()].1);
+            if order {
+                parents.push("Order".into());
+            }
+            let own = random(r, 4);
+            src += &format!("interface I{k}{}:\n", if parents.is_empty() { String::new() } else { format!("({})", parents.join(", ")) });
+            let mut any = false;
+            for m in 0..4 {
+                if let (Some(t), None) = (own[m], all[m]) {
+                    src += &format!("    def m{m}(self) -> {}\n", types[t]);
+                    all[m] = own[m];
+                    any = true;
+                }
+            }
+            src += if any { "\n" } else { "    pass\n\n" };
+            ifaces.push((all, order));
+            // Uses everything the interface promises.
+            src += &format!("def f{k}[T: I{k}](x: T) -> int:\n    n = 0\n");
+            for m in (0..4).filter(|m| all[*m].is_some()) {
+                src += &format!("    print(x.m{m}())\n");
+            }
+            if order {
+                src += "    if x < x:\n        n = 1\n";
+            }
+            src += &format!("    return n\n\ndef g{k}[U: I{k}](x: U) -> int:\n    return f{k}(x)\n\n");
+        }
+        let mut structs = vec![];
+        for k in 0..4 {
+            let (own, less) = (random(r, 1 + k % 2), r.below(2) == 0);
+            src += &format!("struct S{k}:\n    v: int\n");
+            for m in 0..4 {
+                if let Some(t) = own[m] {
+                    src += &format!("\n    def m{m}(self) -> {}:\n        return {}\n", types[t], value(t));
+                }
+            }
+            if less {
+                src += &format!("\n    def less(self, other: S{k}) -> bool:\n        return self.v < other.v\n");
+            }
+            src += "\n";
+            structs.push((own, less));
+        }
+        // A wrapper has the methods if its content does.
+        src += "struct W[T]:\n    t: T\n";
+        for m in 0..4 {
+            src += &format!("\n    def m{m}(self) -> {} where T: M{m}:\n        return self.t.m{m}()\n", types[m % 3]);
+        }
+        src += "\n    def less(self, other: W[T]) -> bool where T: Order:\n        return self.t < other.t\n\n";
+        for m in 0..4 {
+            src += &format!("interface M{m}:\n    def m{m}(self) -> {}\n\n", types[m % 3]);
+        }
+        src += "def main():\n";
+        let mut want = vec![];
+        for _ in 0..8 {
+            let (k, s, depth) = (r.below(5), r.below(5), r.below(3));
+            let (mut has, mut less) = if s == 4 { ([None; 4], true) } else { structs[s] };
+            let mut x = if s == 4 { "3".to_string() } else { format!("S{s}(1)") };
+            for _ in 0..depth {
+                x = format!("W({x})");
+                has = std::array::from_fn(|m| (has[m] == Some(m % 3)).then_some(m % 3));
+            }
+            less |= s == 4;
+            let (need, order) = ifaces[k];
+            let ok = (0..4).all(|m| need[m].is_none() || need[m] == has[m]) && (!order || less);
+            src += &format!("    print({}{k}({x}))\n", r.pick(&["f", "g"]));
+            if !ok {
+                want.push(src.lines().count());
+            }
+        }
+        let mut sm = SourceMap::default();
+        let (_, ds) = wanger::compile(Path::new("m.wr"), &|_| Ok(src.clone()), &Options::default(), &mut sm);
+        let text: String = ds.iter().map(|d| d.render(&sm)).collect();
+        let got: Vec<usize> = text.lines().filter_map(|l| l.trim_start().strip_prefix("--> m.wr:")?.split(':').next()?.parse().ok()).filter(|l| src.lines().nth(l - 1).unwrap().starts_with("    print(")
+            && *l > src.lines().position(|l| l == "def main():").unwrap()).collect();
+        if got != want || ds.len() != want.len() || !ds.iter().all(|d| d.code == Some("E09")) {
+            bad.lock().unwrap().push(format!("--- seed {i}: expected errors in lines {want:?}, got {got:?}\n{src}\n{text}"));
+        }
+    });
+    let bad = bad.into_inner().unwrap();
+    assert!(bad.is_empty(), "{} programs judged wrongly\n{}", bad.len(), bad[0]);
+}
+
+/// A definition that is accepted for an unknown `T` must be accepted for every type that satisfies its
+/// constraints. Otherwise errors would appear inside generic code after all.
+#[test]
+fn definitions_hold_for_all_types() {
+    const STATEMENTS: &[&str] = &[
+        "n += int(a == b)", "n += int(a < b)", "n += int(xs == ys)", "n += int(a != xs[0])", "print(a, xs)", "s = f\"{a}{b}\"\n    print(s)",
+        "ys.append(a.clone())", "ys.append(a)", "ys.append(c)", "ys[0] = xs[0].clone()", "ys[0] = xs[0]", "ys.sort()", "n += hash(a)",
+        "d: Dict[T, int] = Dict()\n    d[a.clone()] = 1\n    print(d.get(b), d.keys())", "e: Set[T] = Set()\n    print(e.add(c))",
+        "n += int(xs.contains(a))", "print(xs.index(b))", "ys.extend(xs)", "ys.reverse()", "ys.swap(0, 0)", "ys.insert(0, a.clone())",
+        "u = a\n    print(u)", "u = [a, a]\n    print(u)", "u = [a] * 2\n    print(u)", "u = xs[0:1]\n    print(u)", "u = xs.clone()\n    print(u)",
+        "ys[0] = a + b", "ys[0] = a * 2 - b", "ys[0] = -a", "ys[0] += a", "z: T = 0\n    print(z)", "print(max(a, b), min(a, 1), abs(b), float(a))",
+        "t: T = 0\n    parallel for i in range(len(xs)):\n        t += xs[i]\n    print(t)", "parallel for i in range(len(ys)):\n        ys[i] = a.clone()",
+        "parallel for i in range(len(ys)):\n        ys[i] = a", "for x in xs:\n        n += int(x == a)", "for mut y in ys:\n        y = a.clone()",
+        "o = Some(a)\n    print(o)", "o = Some(c)\n    print(o.unwrap())", "o = Some(a.clone())\n    print(o.is_some(), o.clone())",
+        "w = W(c)\n    print(w.v)", "w = W(a.clone())\n    w.v = b.clone()\n    print(w)", "w = W(a)\n    print(w == w)", "w = W([a.clone()])\n    print(w.clone().v)",
+        "print([x.clone() for x in xs if x < a])", "print([x for x in xs])", "n += a.size()", "ys[0].grow()", "print(a.make())", "ys.append(a.make())",
+        "a = b", "ys = [a.clone()]", "print(len(a))", "print(a[0])", "print(a.v)", "print(a / b)", "print(a // b)", "print(a <= b)", "print(a + 1)",
+        "print(W(a.clone()) < W(b.clone()))", "print(ys.pop())", "n += int(a in xs)", "print(a if a == b else b)", "print(a * 9007199254740993)",
+        "match xs.index(a):\n        case Some(k):\n            n += k\n        case None:\n            pass", "ys.append(use(c))", "ys.append(same(a))",
+    ];
+    const LIMITS: &[&str] = &["Equal", "Order", "Hash", "Clone", "Copy", "Number", "Size", "Grow", "Make"];
+    // Values of types that satisfy different sets of constraints.
+    const VALUES: &[&str] = &["1", "1.5", "\"s\"", "True", "byte(1)", "[1]", "[1.5]", "P(1)", "Q(\"q\")", "R(1)", "K(1)", "E.B(2)", "Some(1)", "W(1)", "W(\"x\")", "W(R(1))", "float4(1.0)", "[float4(1.0)]", "C(1)"];
+    const TYPES: &str = "interface Size:\n    def size(self) -> int\n\ninterface Grow:\n    def grow(mut self)\n\ninterface Make:\n    def make(self) -> Self\n\n\
+        struct W[T]:\n    v: T\n\n    def less(self, other: W[T]) -> bool where T: Order:\n        return self.v < other.v\n\n\
+        struct P:\n    x: int\n\n    def size(self) -> int:\n        return 1\n\n    def grow(mut self):\n        self.x += 1\n\n    def make(self) -> P:\n        return P(1)\n\n\
+        struct Q:\n    s: str\n\n    def less(self, other: Q) -> bool:\n        return self.s < other.s\n\n    def make(self) -> Q:\n        return Q(\"m\")\n\n    def size(self) -> int:\n        return 2\n\n\
+        struct R:\n    x: int\n\n    def drop(mut self):\n        pass\n\n    def size(self) -> int:\n        return 3\n\n    def grow(mut self):\n        pass\n\n    def make(self) -> R:\n        return R(1)\n\n    def less(self, other: R) -> bool:\n        return False\n\n\
+        struct K:\n    x: float\n\n    def less(self, other: K) -> int:\n        return 1\n\n    def grow(self):\n        pass\n\n\
+        struct C:\n    x: int\n\n    def clone(self) -> int:\n        return self.x\n\n\
+        enum E:\n    A\n    B(x: int)\n\n    def less(self, other: E) -> bool:\n        return False\n\n\
+        def use[T](own x: T) -> T:\n    return x\n\ndef same[T: Clone](x: T) -> T:\n    return x.clone()\n\n";
+    let (bad, accepted, uses) = (Mutex::new(vec![]), AtomicUsize::new(0), AtomicUsize::new(0));
+    parallel(setting("WANGER_FUZZ_DEFINITIONS", 1500), |i| {
+        let r = &mut Rng((i + setting("WANGER_FUZZ_SEED", 0)) as u64 ^ 0xdef5);
+        let mut limits = vec![];
+        (0..1 + r.below(3)).for_each(|_| limits.push(*r.pick(LIMITS)));
+        let body: String = (0..1 + r.below(3)).map(|_| format!("    {}\n", r.pick(STATEMENTS))).collect();
+        let def = format!("{TYPES}def f[T: {}](a: T, b: T, own c: T, xs: List[T], mut ys: List[T]) -> int:\n    n = 0\n{body}    return n\n\n", limits.join(" + "));
+        let compile = |text: String| {
+            let mut sm = SourceMap::default();
+            let (ir, ds) = wanger::compile(Path::new("m.wr"), &|_| Ok(text.clone()), &Options::default(), &mut sm);
+            (ir.is_some(), ds.iter().filter(|d| d.code != Some("E09")).map(|d| d.render(&sm)).collect::<String>(), ds.len())
+        };
+        if !compile(format!("{def}def main():\n    pass\n")).0 {
+            return;
+        }
+        accepted.fetch_add(1, Ordering::Relaxed);
+        for v in VALUES {
+            let text = format!("{def}def main():\n    ys = [{v}]\n    print(f({v}, {v}, {v}, [{v}], mut ys))\n");
+            let (ok, others, n) = compile(text.clone());
+            uses.fetch_add(ok as usize, Ordering::Relaxed);
+            // Either it is fine, or the constraint is not met, and nothing else is wrong.
+            if !ok && (others.contains("error") || n == 0) {
+                bad.lock().unwrap().push(format!("--- seed {i}\n{text}\n{others}").replace(TYPES, ""));
+            }
+        }
+    });
+    let bad = bad.into_inner().unwrap();
+    assert!(bad.is_empty(), "{} uses of accepted definitions are rejected\n{}", bad.len(), bad[..bad.len().min(6)].join("\n"));
+    let (a, u) = (accepted.into_inner(), uses.into_inner());
+    assert!(a > 100 && u > 300, "too few accepted: {a} definitions, {u} uses");
 }
 
 /// An integer expression over the loop variable, invariants and whatever else is in scope.

@@ -1,0 +1,25 @@
+#! error[E09]: `P` does not satisfy `Order`, which `inner` requires
+#! constraint_nested.wr:15:12
+#! why: it has no method `less`
+#! help: add `def less(self, other: P) -> bool:` to `P`
+#! error[E09]: `P` does not satisfy `Order`, which `checked` requires
+#! constraint_nested.wr:25:35
+#! 2 errors found
+struct P:
+    x: int
+
+def inner[T: Order](a: T, b: T) -> bool:
+    return a < b
+
+def middle[T](xs: List[T]) -> bool:
+    return inner(xs[0], xs[1])
+
+def outer[T](x: T, y: T) -> bool:
+    return middle([x.clone(), y.clone()])
+
+def checked[T: Order](xs: List[T]) -> bool:
+    return inner(xs[0], xs[1])
+
+def main():
+    print(outer(P(1), P(2)))
+    print(len([P(1), P(2)]) + int(checked([P(1), P(2)])))

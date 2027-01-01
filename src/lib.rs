@@ -58,7 +58,7 @@ pub fn compile(file: &Path, read: &dyn Fn(&Path) -> Result<String, String>, opt:
     if diags.is_empty() {
         let i = sm.add("<std>".into(), STD.into());
         mods.push(parser::parse_module(check::STD, STD, sm.files[i].base).unwrap_or_else(|d| panic!("standard library: {}", d.render(sm))));
-        let (prog, ds) = check::check(&mods, opt.tests);
+        let (prog, ds) = check::check(&mods, opt.tests, opt.check_std);
         diags.extend(ds);
         if !has_errors(&diags) {
             for f in prog.funcs.iter().flatten() {

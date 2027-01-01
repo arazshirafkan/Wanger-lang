@@ -1,0 +1,61 @@
+#! error: interface `A` includes itself
+#! interface_rules.wr:24:11
+#! error: interface `B` includes itself
+#! interface_rules.wr:26:11
+#! error: unknown interface `Missing`
+#! interface_rules.wr:28:13
+#! error: unknown type `Unknown`
+#! interface_rules.wr:32:20
+#! error: method `f` is declared twice
+#! interface_rules.wr:33:9
+#! error: an interface cannot require `drop`
+#! interface_rules.wr:34:9
+#! help: it is never called by hand, and every type can be dropped
+#! error: method `g` must take `self` first
+#! interface_rules.wr:35:9
+#! error: no type can satisfy these constraints: they disagree about method `size`
+#! interface_rules.wr:43:11
+#! error: `C` is defined more than once
+#! interface_rules.wr:45:11
+#! interface_rules.wr:48:15
+#! error: method `size` is defined more than once
+#! interface_rules.wr:57:9
+#! 11 errors found
+interface A(B): pass
+
+interface B(A): pass
+
+interface C(Missing):
+    def f(self) -> int
+
+interface D:
+    def f(self) -> Unknown
+    def f(self) -> int
+    def drop(mut self)
+    def g(x: int) -> int
+
+interface E1:
+    def size(self) -> int
+
+interface E2:
+    def size(self) -> float
+
+interface E3(E1, E2): pass
+
+interface C:
+    def h(self)
+
+def f[T: E1 + E2](x: T) -> int:
+    return 1
+
+struct S:
+    x: int
+
+    def size(self) -> int:
+        return 1
+
+    def size(self) -> float:
+        return 1.0
+
+def main():
+    print(1)

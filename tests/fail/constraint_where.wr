@@ -1,0 +1,37 @@
+#! error: `U` is not a type parameter of `Box`
+#! constraint_where.wr:27:35
+#! error[E09]: `Handle` does not satisfy `Clone`, which `Box.copy` requires
+#! constraint_where.wr:32:9
+#! why: `Handle` has a `drop` method, so two copies would release the same resource twice
+#! error[E09]: `Box[bool]` does not satisfy `Order`, which `List.sort` requires
+#! constraint_where.wr:34:5
+#! why: its method `less` needs `bool` to satisfy `Order`, but `<` is not defined for `bool`
+#! error[E09]: `Handle` does not satisfy `Clone`, which `Dict.get` requires
+#! constraint_where.wr:37:11
+#! 4 errors found
+struct Handle:
+    fd: int
+
+    def drop(mut self):
+        print("closed", self.fd)
+
+struct Box[T]:
+    v: T
+
+    def less(self, other: Box[T]) -> bool where T: Order:
+        return self.v < other.v
+
+    def copy(self) -> T where T: Clone:
+        return self.v.clone()
+
+    def bad(self) -> int where U: Order:
+        return 1
+
+def main():
+    b = Box(Handle(1))
+    c = b.copy()
+    xs = [Box(True), Box(False)]
+    xs.sort()
+    d: Dict[int, Handle] = Dict()
+    d[1] = Handle(2)
+    print(d.get(1), d.values())

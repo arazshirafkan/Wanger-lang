@@ -1,0 +1,62 @@
+#! error: unknown interface `Shap`
+#! constraint_names.wr:31:10
+#! help: did you mean `Shape`?
+#! error: `Point` is a type, not an interface
+#! constraint_names.wr:34:10
+#! help: a constraint names an interface, such as `Order`, or one declared with `interface`
+#! error: `int` is a type, not an interface
+#! constraint_names.wr:37:10
+#! error: `Shape` is an interface, not a type
+#! constraint_names.wr:40:10
+#! help: use it as a constraint, e.g. `def f[T: Shape](x: T)`; the function is then compiled for each type it is used with
+#! error: interface `Shape` takes 0 type arguments, found 1
+#! constraint_names.wr:43:10
+#! error: module `geometry` is not imported
+#! constraint_names.wr:46:10
+#! help: add `import geometry`
+#! error: `U` is not a type parameter of `g`
+#! constraint_names.wr:49:32
+#! constraint_names.wr:52:20
+#! constraint_names.wr:52:30
+#! error: unknown type `Self`
+#! constraint_names.wr:58:27
+#! help: `Self` is only available in an `interface`; write the name of the type
+#! 10 errors found
+interface Shape:
+    def area(self) -> float
+
+struct Point:
+    x: int
+
+def a[T: Shap](x: T) -> int:
+    return 1
+
+def b[T: Point](x: T) -> int:
+    return 1
+
+def c[T: int](x: T) -> int:
+    return 1
+
+def d(x: Shape) -> float:
+    return x.area()
+
+def e[T: Shape[int]](x: T) -> int:
+    return 1
+
+def f[T: geometry.Shape](x: T) -> int:
+    return 1
+
+def g[T](x: T) -> int where U: Shape:
+    return 1
+
+def h[T: Shape](x: Shape) -> Shape:
+    return 1
+
+struct Self2:
+    x: int
+
+    def same(self, other: Self) -> bool:
+        return True
+
+def main():
+    print(1)

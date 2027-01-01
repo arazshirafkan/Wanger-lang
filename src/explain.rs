@@ -72,6 +72,17 @@ Every variant must be handled, so that adding a variant points out all places
 that need to change.
 
 Fix: add the missing cases, or `case _:` for everything else.",
+        "E09" => "\
+E09: a type does not satisfy a constraint
+
+    def largest[T: Order + Clone](xs: List[T]) -> T
+
+can only be used with types that have an order and can be cloned. The message
+says what the type is missing. Types satisfy interfaces by having the methods,
+with exactly the same signatures; there is nothing else to declare.
+
+Fix: add the method to the type, or use another type. Inside a generic function,
+add the constraint to its own type parameter.",
         _ => return None,
     })
 }

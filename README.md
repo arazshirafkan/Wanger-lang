@@ -39,7 +39,7 @@ error[E05]: cannot read `xs` while it is being modified
   = help: compute the value into a variable before this statement or loop
 ```
 
-Failures are values, and the compiler does not let you ignore them:
+Failures are values, and the compiler warns if you ignore one:
 
 ```python
 def read_port(path: str) -> Result[int]:
@@ -47,7 +47,29 @@ def read_port(path: str) -> Result[int]:
     return parse_int(text.trim()).context("port")
 ```
 
-**Status: 0.2, experimental.** Generics, enums, `match`, error values, hash tables, files, TCP and a
+Generic code states what it needs, and is checked against that once. Any type with the right methods fits:
+
+```python
+interface Shape:
+    def area(self) -> float
+
+struct Square:
+    side: float
+
+    def area(self) -> float:
+        return self.side * self.side
+
+def total[T: Shape](shapes: List[T]) -> float:
+    sum = 0.0
+    for s in shapes:
+        sum += s.area()
+    return sum
+
+def main():
+    print(total([Square(1.0), Square(2.0)]))
+```
+
+**Status: 0.3, experimental.** Generics with constraints, enums, `match`, error values, hash tables, files, TCP and a
 formatter work and are tested. There is no async, package manager, debugger support or TLS, and nobody has
 used it in production. [docs/ROADMAP.md](docs/ROADMAP.md) tracks what is missing.
 
@@ -70,12 +92,14 @@ wanger build --release      # optimized; all safety checks stay on
 
 `wanger help` lists every option.
 
-[Examples](examples): a word counter, CSV processing, a JSON parser, parallel computation, and an HTTP server
-and client.
+[Examples](examples): a word counter, CSV processing, a JSON parser, parallel computation, constrained generics
+(`inventory.wr`), and an HTTP server and client.
 
 ## Documentation
 
-- [Language reference](docs/LANGUAGE.md)
+- [Language guide](docs/LANGUAGE.md)
+- [Specification](SPECIFICATION.md): the exact rules, and what is unsupported
+- [Generic constraints](docs/CONSTRAINTS.md): why they work the way they do
 - [Ownership](docs/OWNERSHIP.md): what the model allows, what it rules out, and why
 - [Design and trade-offs](docs/DESIGN.md): memory management, safety checks, what was given up
 - [Performance](docs/PERFORMANCE.md): method, results, limits of the evidence
@@ -88,6 +112,7 @@ and client.
 cargo test                        # needs libclang-rt-18-dev for the sanitizer runs
 python3 bench/run.py              # cross-language benchmarks, three minutes on an idle machine; --name NAME keeps older results
 python3 bench/loop_checks.py      # effect of moving safety checks out of loops
+python3 bench/compile_generics.py target/release/wanger   # compile time of generic-heavy programs
 python3 bench/regress.py          # performance regression gate
 python3 bench/ergonomics.py       # program-size comparison
 ```

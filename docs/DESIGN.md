@@ -73,6 +73,7 @@ function is thread-safe if it is called from `parallel for`.
 |---|---|
 | `lexer`, `parser`, `ast` | syntax |
 | `check` | names and types; creates one copy of each generic function and type per set of type arguments |
+| `check/constraint` | interfaces, constraints, and checking constrained definitions by themselves |
 | `parallel`, `borrowck` | data races, ownership |
 | `ranges` | which safety checks of a loop can be decided before it |
 | `codegen` | LLVM IR as text |
@@ -114,6 +115,20 @@ iteration, after the same side effects, or not at all if the loop ends earlier.
 
 Costs: larger code (11% for `matmul`) and a few instructions per loop entry. Loops with more than 24
 distinct checks, and loops containing other loops, are left alone. `--no-loop-opt` turns it off.
+
+## Generic constraints
+
+Interfaces are structural, so there are no implementations that could conflict, and they disappear before code
+generation. [CONSTRAINTS.md](CONSTRAINTS.md) compares the alternatives. In the compiler:
+
+- A constrained definition is checked with an opaque type per type parameter, in a pass of its own whose output is
+  discarded. Each definition is checked once, however often it is used.
+- At a use, `satisfies(type, interface)` answers from a cache. A question met again while it is being answered counts as
+  yes; if it ends in no, the answers that may have relied on it are discarded.
+- Constraints of types are checked only after all layouts are known, since they may depend on them.
+- Names of deeply nested specializations are abbreviated. Written out, they double in length with every level.
+
+The definitions of the standard library are checked by the test suite, not on every run of the compiler.
 
 ## Hash tables
 

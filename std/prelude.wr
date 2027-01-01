@@ -1,6 +1,32 @@
 # The Wanger standard library. Written in Wanger and compiled with every program; only what a
 # program uses ends up in its executable. Names starting with `_` are internal.
 
+# ---- constraints for type parameters ----
+
+# These stand for operations of the language, and the compiler knows which types have them.
+
+# `==`, `!=`. Everything except `float4`.
+interface Equal: pass
+
+# `<`. Numbers, `byte`, `str`, and types with `def less(self, other: Self) -> bool`.
+interface Order: pass
+
+# `hash(x)`. Everything that contains no floats.
+interface Hash(Equal): pass
+
+# `x.clone()`. Everything that contains no type with a `drop` method.
+interface Clone: pass
+
+# Assignment copies instead of moving. Types that own no memory and have no `drop` method.
+interface Copy(Clone): pass
+
+# `+ - *`, all comparisons, `-x`, `abs`, `min`, `max`, `float(x)` and integer literals: `int` and `float`.
+interface Number(Equal, Order, Copy): pass
+
+# Errors that can say what was being attempted, for `Result.context`.
+interface Context:
+    def context(own self, message: str) -> Self
+
 # ---- optional values and recoverable errors ----
 
 enum Option[T]:
@@ -67,7 +93,7 @@ enum Result[T, E]:
                 return Some(error)
 
     # Say what was being attempted: "MESSAGE: original error".
-    def context(own self, message: str) -> Result[T, E]:
+    def context(own self, message: str) -> Result[T, E] where E: Context:
         match own self:
             case Ok(value):
                 return Ok(value)
@@ -296,13 +322,13 @@ def str_words(s: str) -> List[str]:
 
 # ---- List methods: `xs.NAME(...)` calls `list_NAME(xs, ...)` ----
 
-def list_index[T](xs: List[T], x: T) -> Option[int]:
+def list_index[T: Equal](xs: List[T], x: T) -> Option[int]:
     for i in range(len(xs)):
         if xs[i] == x:
             return Some(i)
     return None
 
-def list_contains[T](xs: List[T], x: T) -> bool:
+def list_contains[T: Equal](xs: List[T], x: T) -> bool:
     return xs.index(x).is_some()
 
 def list_reverse[T](mut xs: List[T]):
@@ -327,14 +353,14 @@ def list_remove[T](mut xs: List[T], i: int) -> T:
     return xs.pop()
 
 # Append copies of all elements of `ys`.
-def list_extend[T](mut xs: List[T], ys: List[T]):
+def list_extend[T: Clone](mut xs: List[T], ys: List[T]):
     for y in ys:
         xs.append(y.clone())
 
 # Sort in place by `<`. Equal elements may change their relative order.
 # Quicksort; insertion sort for short runs; heapsort if the pivots keep being bad, so the worst case
 # stays O(n log n).
-def list_sort[T](mut xs: List[T]):
+def list_sort[T: Order](mut xs: List[T]):
     depth = 2
     n = len(xs)
     while n > 1:
@@ -342,7 +368,7 @@ def list_sort[T](mut xs: List[T]):
         depth += 2
     _sort_range(mut xs, 0, len(xs), depth)
 
-def _sort_range[T](mut xs: List[T], start: int, stop: int, depth: int):
+def _sort_range[T: Order](mut xs: List[T], start: int, stop: int, depth: int):
     lo = start
     hi = stop
     limit = depth
@@ -386,7 +412,7 @@ def _sort_range[T](mut xs: List[T], start: int, stop: int, depth: int):
             xs.swap(m, m - 1)
             m -= 1
 
-def _heap_sort[T](mut xs: List[T], lo: int, hi: int):
+def _heap_sort[T: Order](mut xs: List[T], lo: int, hi: int):
     n = hi - lo
     for i in range(n // 2 - 1, -1, -1):
         _sift_down(mut xs, lo, i, n)
@@ -394,7 +420,7 @@ def _heap_sort[T](mut xs: List[T], lo: int, hi: int):
         xs.swap(lo, lo + end)
         _sift_down(mut xs, lo, 0, end)
 
-def _sift_down[T](mut xs: List[T], lo: int, start: int, n: int):
+def _sift_down[T: Order](mut xs: List[T], lo: int, start: int, n: int):
     i = start
     while 2 * i + 1 < n:
         child = 2 * i + 1
@@ -409,7 +435,7 @@ def _sift_down[T](mut xs: List[T], lo: int, start: int, n: int):
 
 # Entries are stored densely in insertion order; `_table` maps hashes to entry number + 1 (0: free) by
 # linear probing. Removing an entry moves the last one into its place.
-struct Dict[K, V]:
+struct Dict[K: Hash, V]:
     _keys: List[K] = []
     _vals: List[V] = []
     _hashes: List[int] = []
@@ -438,13 +464,13 @@ struct Dict[K, V]:
         return self.slot(key) >= 0
 
     # A copy of the value for `key`.
-    def get(self, key: K) -> Option[V]:
+    def get(self, key: K) -> Option[V] where V: Clone:
         i = self.slot(key)
         if i < 0:
             return None
         return Some(self._vals[i].clone())
 
-    def get_or(self, key: K, own default: V) -> V:
+    def get_or(self, key: K, own default: V) -> V where V: Clone:
         i = self.slot(key)
         if i < 0:
             return default
@@ -486,10 +512,10 @@ struct Dict[K, V]:
         self._hashes.clear()
         self._table.clear()
 
-    def keys(self) -> List[K]:
+    def keys(self) -> List[K] where K: Clone:
         return self._keys.clone()
 
-    def values(self) -> List[V]:
+    def values(self) -> List[V] where V: Clone:
         return self._vals.clone()
 
     # Where entry `e` is recorded in the table.
@@ -525,7 +551,7 @@ struct Dict[K, V]:
             i = (i + 1) & mask
         self._table[hole] = 0
 
-struct Set[T]:
+struct Set[T: Hash]:
     _items: Dict[T, bool] = Dict()
 
     def len(self) -> int:
@@ -548,7 +574,7 @@ struct Set[T]:
     def clear(mut self):
         self._items.clear()
 
-    def to_list(self) -> List[T]:
+    def to_list(self) -> List[T] where T: Clone:
         return self._items.keys()
 
 # ---- TCP ----

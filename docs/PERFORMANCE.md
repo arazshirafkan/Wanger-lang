@@ -90,6 +90,12 @@ Limits: one machine, a shared VM without CPU pinning, small programs, and all ve
 author. File I/O goes through the page cache, so it measures the software path, not the disk. Network and
 async I/O are not measured.
 
+## Compiler
+
+Constraints cost nothing at run time: the 0.3 compiler generates the same code for every benchmark as 0.2. Checking
+ordinary programs takes about 2% longer, and up to 12% where nearly all code specializes constrained parts of the library. Generic types nested 22 levels deep, each level using the previous one twice, needed
+time and memory proportional to 2^22 and no longer do. [Numbers](../bench/results/0.3-compile.md).
+
 ## Regression gate
 
 `python3 bench/regress.py` compares Wanger's time relative to C++, and binary size, with `bench/baseline.json`

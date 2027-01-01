@@ -1,0 +1,52 @@
+#! error[E07]: `T` cannot be cloned
+#! constraint_struct.wr:29:21
+#! help: add the constraint: `T: Order + Clone`
+#! error[E09]: `float` does not satisfy `Hash`, which `Dict` requires
+#! constraint_struct.wr:32:11
+#! why: it is a float type, and equal floats can have different bits
+#! error[E09]: `K` does not satisfy `Hash`, which `Dict` requires
+#! constraint_struct.wr:35:11
+#! why: nothing is known about `K` that implies it
+#! help: add the constraint: `K: Order + Hash`
+#! error[E09]: `P` does not satisfy `Order`, which `Sorted` requires
+#! constraint_struct.wr:44:13
+#! why: it has no method `less`
+#! help: add `def less(self, other: P) -> bool:` to `P`
+#! error[E09]: `bool` does not satisfy `Order`, which `Sorted` requires
+#! constraint_struct.wr:48:8
+#! why: `<` is not defined for `bool`
+#! constraint_struct.wr:49:9
+#! error: cannot tell the element type of this empty list
+#! constraint_struct.wr:51:19
+#! help: annotate it, e.g. `xs: List[int] = []`
+#! 7 errors found
+struct Sorted[T: Order]:
+    items: List[T] = []
+
+    def smallest(self) -> Option[T]:
+        if len(self.items) == 0:
+            return None
+        return Some(self.items[0].clone())
+
+struct Index[K, V]:
+    rows: Dict[K, V] = Dict()
+
+struct Holder[K: Order]:
+    rows: Dict[K, int] = Dict()
+
+enum Tree[T: Order]:
+    Leaf
+    Node(left: List[Tree[T]], value: T, right: List[Tree[T]])
+
+struct P:
+    x: int
+
+def size(s: Sorted[P]) -> int:
+    return len(s.items)
+
+def main():
+    a: Sorted[bool] = Sorted()
+    b = Sorted([P(1)])
+    c: Index[float, int] = Index()
+    d = Tree.Node([], P(1), [])
+    print(len(a.items), len(b.items), len(c.rows), d)

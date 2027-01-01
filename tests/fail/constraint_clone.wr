@@ -1,0 +1,37 @@
+#! error[E09]: `C` does not satisfy `Clone`, which `copy` requires
+#! constraint_clone.wr:33:11
+#! why: its method `clone` is `def clone(self) -> int`
+#! help: it must be `def clone(self) -> C`
+#! error[E09]: `C` does not satisfy `Copy`, which `twice` requires
+#! constraint_clone.wr:34:11
+#! why: `Copy` includes `Clone`, and its method `clone` is `def clone(self) -> int`
+#! error[E09]: `C` does not satisfy `Clone`, which `Dict.get` requires
+#! constraint_clone.wr:35:11
+#! error[E09]: `C` does not satisfy `Order`, which `List.sort` requires
+#! constraint_clone.wr:37:5
+#! why: its method `less` is `def less(self, other: C) -> int`
+#! help: it must be `def less(self, other: C) -> bool`
+#! 4 errors found
+# `clone` and `less` have a meaning in the language, so their signatures matter.
+struct C:
+    x: int
+
+    def clone(self) -> int:
+        return self.x
+
+    def less(self, other: C) -> int:
+        return 0
+
+def copy[T: Clone](x: T) -> T:
+    return x.clone()
+
+def twice[T: Copy](x: T) -> List[T]:
+    return [x, x]
+
+def main():
+    d: Dict[int, C] = Dict()
+    print(copy(C(1)))
+    print(twice(C(1)))
+    print(d.get(1))
+    xs = [C(1)]
+    xs.sort()

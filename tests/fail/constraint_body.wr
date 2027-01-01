@@ -1,0 +1,84 @@
+#! error: cannot apply `<` to `T` and `T`
+#! constraint_body.wr:45:12
+#! help: add the constraint: `T: Equal + Order`
+#! error: cannot apply `==` to `T` and `T`
+#! constraint_body.wr:48:12
+#! help: add the constraint: `T: Order + Equal`
+#! error: cannot apply `+` to `T` and `T`
+#! constraint_body.wr:51:12
+#! help: add the constraint: `T: Order + Number`
+#! error: cannot apply `/` to `T` and `T`
+#! constraint_body.wr:54:12
+#! help: no constraint provides `/`; pass the operation in through an interface of your own
+#! error: `T` has no method `perimeter`
+#! constraint_body.wr:57:14
+#! help: state what `T` must have: an `interface` with `perimeter`, as a constraint
+#! error[E07]: `T` cannot be cloned
+#! constraint_body.wr:60:12
+#! help: add the constraint: `T: Shape + Clone`
+#! error[E03]: cannot move `x`: it is borrowed, not owned
+#! constraint_body.wr:63:12
+#! why: the owner still uses this value and will free it
+#! help: declare the parameter `own x` to take ownership, or use `x.clone()`
+#! error[E01]: `x` was moved and can no longer be used
+#! constraint_body.wr:66:16
+#! why: the new owner may already have freed it
+#! help: use `x.clone()` at the move if you need both copies
+#! error[E09]: `T` does not satisfy `Hash`, which `Dict` requires
+#! constraint_body.wr:69:8
+#! why: nothing is known about `T` that implies it
+#! help: add the constraint: `T: Clone + Hash`
+#! error[E09]: `T` does not satisfy `Order`, which `List.sort` requires
+#! constraint_body.wr:74:5
+#! help: add the constraint: `T: Clone + Order`
+#! error: cannot apply `<` to `U` and `U`
+#! constraint_body.wr:78:12
+#! help: declare it as `U: Order`
+#! error: cannot apply `*` to `T` and `float`
+#! constraint_body.wr:81:16
+#! help: `T` can be `int` or `float`; only integer literals work with both
+#! 12 errors found
+interface Shape:
+    def area(self) -> float
+
+def order[T: Equal](a: T, b: T) -> bool:
+    return a < b
+
+def equal[T: Order](a: T, b: T) -> bool:
+    return a == b
+
+def add[T: Order](a: T, b: T) -> bool:
+    return a + b < b
+
+def divide[T: Number](a: T, b: T) -> T:
+    return a / b
+
+def perimeter[T: Shape](x: T) -> float:
+    return x.perimeter()
+
+def copies[T: Shape](x: T) -> T:
+    return x.clone()
+
+def moves[T: Clone](x: T) -> T:
+    return x
+
+def twice[T: Order](own x: T) -> List[T]:
+    return [x, x]
+
+def table[T: Clone](x: T) -> int:
+    d: Dict[T, int] = Dict()
+    return len(d)
+
+def sorts[T: Clone](xs: List[T]) -> List[T]:
+    ys = xs.clone()
+    ys.sort()
+    return ys
+
+def other[T: Order, U](a: T, b: U) -> bool:
+    return b < b
+
+def float_only[T: Number](x: T) -> T:
+    return x * 1.5
+
+def main():
+    print("none of these functions is called")

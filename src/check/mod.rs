@@ -1,10 +1,12 @@
 //! Name resolution, type inference and lowering to HIR.
 mod call;
+mod constraint;
 mod decl;
 
 use crate::ast::{self, Arg, BinOp, Conv, TypeExpr};
 use crate::diag::{suggest, Diag, Level, Span};
 use crate::hir::*;
+use constraint::{Goal, Pending, Why};
 use decl::{Body, FnDecl};
 use std::collections::{HashMap, HashSet};
 
@@ -53,6 +55,9 @@ struct Cx<'a> {
     std: usize,
     type_decls: HashMap<String, (usize, &'a ast::Struct)>,
     fn_decls: HashMap<String, FnDecl<'a>>,
+    ifaces: HashMap<String, (usize, &'a ast::Interface)>,
+    /// Interfaces that include themselves; an error.
+    cyclic: HashSet<String>,
     consts: HashMap<String, &'a ast::Expr>,
     structs: Vec<StructDef>,
     type_ids: HashMap<(String, Vec<Ty>), usize>,
@@ -60,6 +65,21 @@ struct Cx<'a> {
     fn_ids: HashMap<(String, Vec<Ty>), usize>,
     /// Parallel to `sigs`.
     bodies: Vec<Body<'a>>,
+    /// How deeply type arguments are nested, parallel to `structs`.
+    depths: Vec<usize>,
+    /// Stand-ins for type parameters and what is known about them (see constraint.rs).
+    opaque: HashMap<usize, Vec<Goal>>,
+    /// Answers of `satisfies`; `None` while being worked out.
+    solved: HashMap<(Ty, Goal), Option<Result<(), Why>>>,
+    /// Keys of positive answers, in the order found.
+    solved_yes: Vec<(Ty, Goal)>,
+    /// Types whose constraints are still to be checked, and those that failed.
+    pending: Vec<Pending>,
+    /// Types whose fields are being resolved, outermost first.
+    building: Vec<(Span, String)>,
+    unmet: HashSet<usize>,
+    /// Body being checked.
+    current: Option<usize>,
     /// Types being laid out together, and how deep the recursion is.
     batch: Vec<usize>,
     nesting: usize,
@@ -83,35 +103,18 @@ fn qualify(module: &str, name: &str) -> String {
 
 /// Declaration name as the user writes it.
 fn display(q: &str) -> &str {
-    q.strip_prefix(STD).map_or(q, |r| &r[1..])
+    // `<std>.` or, for stand-ins of type parameters, `<number>.`
+    if q.starts_with('<') { q.split_once(">.").map_or(q, |x| x.1) } else { q }
 }
 
-/// The last module must be the standard library.
-pub fn check(modules: &[ast::Module], test_mode: bool) -> (Program, Vec<Diag>) {
-    let mut cx = Cx {
-        modules,
-        std: modules.len() - 1,
-        type_decls: HashMap::new(),
-        fn_decls: HashMap::new(),
-        consts: HashMap::new(),
-        structs: vec![],
-        type_ids: HashMap::new(),
-        sigs: vec![],
-        fn_ids: HashMap::new(),
-        bodies: vec![],
-        batch: vec![],
-        nesting: 0,
-        diags: vec![],
-        module: 0,
-        env: Env::new(),
-        locals: vec![],
-        scopes: vec![],
-        ended: HashMap::new(),
-        poisoned: vec![],
-        ret: Ty::Unit,
-        loops: vec![],
-    };
-    cx.declare();
+/// The last module must be the standard library. `check_std` also verifies its constrained definitions,
+/// which do not change from program to program.
+pub fn check(modules: &[ast::Module], test_mode: bool, check_std: bool) -> (Program, Vec<Diag>) {
+    let (found, failed) = constraint::definitions(modules, check_std);
+    let mut cx = Cx::new(modules);
+    cx.diags = found;
+    cx.collect();
+    cx.start();
     let main = cx.fn_ids.get(&("main".to_string(), vec![])).copied();
     let mut report = None;
     if !test_mode {
@@ -138,27 +141,9 @@ pub fn check(modules: &[ast::Module], test_mode: bool) -> (Program, Vec<Diag>) {
     let mut funcs: Vec<Option<Func>> = vec![];
     while funcs.len() < cx.bodies.len() {
         let id = funcs.len();
-        let b = &cx.bodies[id];
-        let (f, used_at) = (b.f, b.used_at);
-        cx.module = b.module;
-        cx.env = b.env.clone();
-        let n = cx.diags.len();
-        let generic = !cx.env.is_empty();
-        funcs.push(f.body.as_ref().map(|b| cx.func(id, f, b)));
-        let in_std = cx.module == cx.std;
-        if in_std {
-            let mut k = 0;
-            cx.diags.retain(|d| {
-                k += 1;
-                k <= n || d.level == Level::Error
-            });
-        }
-        if let (true, Some(at)) = (generic || in_std, used_at) {
-            let name = display(&cx.sigs[id].name).to_string();
-            for d in cx.diags[n..].iter_mut().filter(|d| d.level == Level::Error) {
-                d.notes.push((at, format!("needed by this use of `{name}`")));
-            }
-        }
+        // The errors of a definition would only be repeated in terms of its uses.
+        let f = if failed.contains(&cx.bodies[id].q) { None } else { cx.body(id) };
+        funcs.push(f);
     }
     let tests = (0..cx.sigs.len())
         .filter(|&i| {
@@ -173,6 +158,80 @@ pub fn check(modules: &[ast::Module], test_mode: bool) -> (Program, Vec<Diag>) {
 }
 
 impl<'a> Cx<'a> {
+    fn new(modules: &'a [ast::Module]) -> Cx<'a> {
+        Cx {
+            modules,
+            std: modules.len() - 1,
+            type_decls: HashMap::new(),
+            fn_decls: HashMap::new(),
+            ifaces: HashMap::new(),
+            cyclic: HashSet::new(),
+            consts: HashMap::new(),
+            structs: vec![],
+            type_ids: HashMap::new(),
+            sigs: vec![],
+            fn_ids: HashMap::new(),
+            bodies: vec![],
+            depths: vec![],
+            opaque: HashMap::new(),
+            solved: HashMap::new(),
+            solved_yes: vec![],
+            pending: vec![],
+            building: vec![],
+            unmet: HashSet::new(),
+            current: None,
+            batch: vec![],
+            nesting: 0,
+            diags: vec![],
+            module: 0,
+            env: Env::new(),
+            locals: vec![],
+            scopes: vec![],
+            ended: HashMap::new(),
+            poisoned: vec![],
+            ret: Ty::Unit,
+            loops: vec![],
+        }
+    }
+
+    /// Check the body of function `id`. Errors in generic code also show the uses that led there.
+    fn body(&mut self, id: usize) -> Option<Func> {
+        let b = &self.bodies[id];
+        let (f, n) = (b.f, self.diags.len());
+        self.module = b.module;
+        self.env = b.env.clone();
+        self.current = Some(id);
+        let out = f.body.as_ref().map(|b| self.func(id, f, b));
+        self.current = None;
+        if self.module == self.std {
+            let mut k = 0;
+            self.diags.retain(|d| {
+                k += 1;
+                k <= n || d.level == Level::Error
+            });
+        }
+        self.trace(id, n);
+        out
+    }
+
+    /// Add to the errors from number `n` on by which uses specialization `id` came about.
+    fn trace(&mut self, id: usize, n: usize) {
+        let mut uses = vec![];
+        let mut at = Some(id);
+        while let Some(k) = at.filter(|_| uses.len() < 8) {
+            let b = &self.bodies[k];
+            if let (true, Some(span)) = (!b.env.is_empty() || b.module == self.std, b.used_at) {
+                uses.push((span, format!("needed by this use of `{}`", display(&self.sigs[k].name))));
+            }
+            at = b.parent;
+        }
+        // Recursion inside one function adds nothing.
+        uses.dedup_by(|a, b| a.0 == b.0);
+        for d in self.diags[n..].iter_mut().filter(|d| d.level == Level::Error) {
+            d.notes.extend(uses.iter().cloned());
+        }
+    }
+
     fn err<T>(&mut self, d: Diag) -> R<T> {
         self.diags.push(d);
         Err(())
@@ -196,6 +255,11 @@ impl<'a> Cx<'a> {
             let l = self.local(n, t.clone(), p.span, storage, imm);
             self.locals[l].read = true;
             params.push(l);
+            if *t == Ty::Unit {
+                // Its type was rejected already; do not complain about every use.
+                self.scopes[0].remove(n);
+                self.poisoned.push(n.clone());
+            }
         }
         let out = self.stmts(body);
         if sig.ret != Ty::Unit && !diverges(&out) && self.diags.iter().all(|d| d.level != Level::Error) {
@@ -434,6 +498,9 @@ impl<'a> Cx<'a> {
                     None if ret == Ty::Unit => StmtKind::Return(None),
                     None => return self.err(Diag::error(s.span, format!("expected a return value of type `{}`", self.show(&ret)))),
                     Some(e) if ret == Ty::Unit => {
+                        if self.current.is_some_and(|i| self.bodies[i].f.ret.is_some()) {
+                            return Err(()); // the declared type was rejected
+                        }
                         return self.err(Diag::error(e.span, "this function does not declare a return type").help("add `-> TYPE` to its signature"))
                     }
                     Some(e) => {
@@ -716,6 +783,14 @@ impl<'a> Cx<'a> {
         Ok(Operand::Place(p))
     }
 
+    /// `int`, `float`, or a type parameter with the constraint `Number`.
+    fn is_number(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Int | Ty::Float) || self.opaque_has(t, "Number")
+    }
+    fn opaque_has(&self, t: &Ty, constraint: &str) -> bool {
+        matches!(t, Ty::Struct(i) if self.opaque.get(i).is_some_and(|k| k.contains(&(format!("{STD}.{constraint}"), vec![]))))
+    }
+
     // ---- expressions ----
 
     fn expect(&mut self, e: &Expr, want: &Ty, decl: Option<Span>) -> R<()> {
@@ -866,6 +941,8 @@ impl<'a> Cx<'a> {
                     };
                 }
                 match i64::try_from(*v) {
+                    // `x: T = 0` with `T: Number`
+                    Ok(v) if want.is_some_and(|t| self.is_number(t) && matches!(t, Ty::Struct(_))) => val(Kind::Int(v), want.unwrap().clone()),
                     Ok(v) => val(Kind::Int(v), Ty::Int),
                     Err(_) => self.err(Diag::error(e.span, "integer literal is too large for `int` (64-bit)")),
                 }
@@ -1010,7 +1087,7 @@ impl<'a> Cx<'a> {
             }
             K::Neg(x) => {
                 let v = self.value(x, want)?;
-                if !matches!(v.ty, Ty::Int | Ty::Float | Ty::Float4) {
+                if !self.is_number(&v.ty) && v.ty != Ty::Float4 {
                     let t = self.show(&v.ty);
                     return self.err(Diag::error(x.span, format!("cannot negate `{t}`")));
                 }
@@ -1189,6 +1266,9 @@ impl<'a> Cx<'a> {
             }
         }
         let ty = self.bin_ty(op, &lv.ty, &rv.ty, l.span, r.span, e.span)?;
+        if matches!(lv.ty, Ty::Struct(i) if self.opaque.contains_key(&i)) {
+            return Ok(Expr { kind: Kind::Bin(op, Box::new(lv), Box::new(rv)), ty, span: e.span });
+        }
         if lv.ty == Ty::Str {
             let b = if op == BinOp::Add { Builtin::StrCat } else { Builtin::StrCmp(op) };
             return Ok(builtin(b, vec![lv, rv], ty, e.span, false));
@@ -1210,7 +1290,9 @@ impl<'a> Cx<'a> {
                 Ty::Byte => op.is_cmp(),
                 Ty::Bool => matches!(op, Eq | Ne),
                 Ty::Str => op.is_cmp() || op == Add,
-                Ty::Struct(_) | Ty::List(_) => matches!(op, Eq | Ne),
+                t if self.is_number(t) => op.is_cmp() || matches!(op, Add | Sub | Mul),
+                Ty::Struct(_) if op == Lt && self.opaque_has(l, "Order") => true,
+                Ty::Struct(_) | Ty::List(_) => matches!(op, Eq | Ne) && self.incomparable(l).is_none(),
                 _ => false,
             };
             if ok {
@@ -1230,6 +1312,19 @@ impl<'a> Cx<'a> {
             (_, Ty::Byte, Ty::Byte) => Some("convert with `int(...)` to do arithmetic on bytes".into()),
             (_, Ty::Bool, Ty::Bool) => Some("use `and` / `or` for logic".into()),
             (Add, Ty::Str, _) | (Add, _, Ty::Str) => Some("use an f-string, e.g. `f\"{x}\"`".into()),
+            (Eq | Ne, _, _) if l == r && self.incomparable(l).is_some_and(|n| self.is_opaque(&n)) => {
+                self.incomparable(l).map(|n| self.declare_as(&n, "Equal"))
+            }
+            (_, Ty::Struct(i), _) | (_, _, Ty::Struct(i)) if self.opaque.contains_key(i) => {
+                let n = &self.structs[*i].name;
+                Some(match op {
+                    _ if l != r && self.is_number(&Ty::Struct(*i)) => format!("`{n}` can be `int` or `float`; only integer literals work with both"),
+                    _ if l != r => format!("`{n}` can be any type that satisfies its constraints, not just one"),
+                    Lt => self.declare_as(n, "Order"),
+                    Add | Sub | Mul | Le | Gt | Ge => self.declare_as(n, "Number"),
+                    _ => format!("no constraint provides `{}`; pass the operation in through an interface of your own", op.sym()),
+                })
+            }
             (Lt, Ty::Struct(_), _) if l == r => Some("define `def less(self, other: ...) -> bool` in the type".into()),
             (Add, Ty::List(_), _) => Some("use `.append(...)` to grow a list".into()),
             _ => None,

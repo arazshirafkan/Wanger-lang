@@ -131,6 +131,7 @@ fn real_main() -> i32 {
     }));
     let target = o.target.as_ref().map_or_else(Target::host, |t| Target::parse(t).unwrap_or_else(|e| fail(e)));
     let opt = Options {
+        check_std: false,
         sanitize: o.sanitize.clone(),
         tests: cmd == "test",
         loop_opt: o.release && !o.no_loop_opt,

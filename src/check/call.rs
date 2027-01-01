@@ -152,7 +152,7 @@ impl<'a> Cx<'a> {
     /// Call a declared function or method, inferring type arguments that are not given.
     pub(super) fn invoke(&mut self, q: &str, recv: Option<(Operand, Span)>, args: &[Arg], explicit: Option<Vec<Ty>>, want: Option<&Ty>, span: Span) -> R<Expr> {
         let d = &self.fn_decls[q];
-        let (module, f, tparams, is_method) = (d.module, d.f, d.tparams, d.owner.is_some());
+        let (module, f, tparams, is_method, extra) = (d.module, d.f, d.tparams, d.owner.is_some(), d.extra.clone());
         let skip = recv.is_some() as usize;
         let name = display(q).to_string();
         if args.len() + skip != f.params.len() {
@@ -164,6 +164,7 @@ impl<'a> Cx<'a> {
             );
         }
         let mut env = self.type_env(q, tparams, explicit, span)?;
+        env.extend(extra);
         if let (Some((o, _)), false) = (&recv, is_method) {
             self.unify(module, f.params[0].ty.as_ref().unwrap(), &o.ty(), tparams, &mut env);
         }
@@ -206,11 +207,20 @@ impl<'a> Cx<'a> {
             self.unify(module, r, w, tparams, &mut env);
         }
         if tparams.iter().any(|t| !env.contains_key(t)) {
+            self.infer_from_bounds(module, &f.bounds, tparams, &mut env);
+        }
+        if tparams.iter().any(|t| !env.contains_key(t)) {
+            if self.lacks_methods(module, &f.bounds, &env, q, span) {
+                return Err(());
+            }
             return self.cannot_infer(q, tparams, &env, span);
         }
         let targs = tparams.iter().map(|t| env[t].clone()).collect();
         let id = self.instantiate_fn(q, targs, Some(span))?;
         let sig = self.sigs[id].clone();
+        if sig.ret == Ty::Unit && f.ret.is_some() {
+            return Err(()); // its result type was rejected
+        }
         for (v, (_, _, t)) in out.iter().zip(&sig.params[skip..]) {
             self.expect(v, t, None)?;
         }
@@ -306,6 +316,12 @@ impl<'a> Cx<'a> {
             return self.err(Diag::error(span, format!("missing {} in `{name}(...)`", missing.join(", "))));
         }
         if s.tparams.iter().any(|t| !env.contains_key(t)) {
+            self.infer_from_bounds(module, &s.bounds, &s.tparams, &mut env);
+        }
+        if s.tparams.iter().any(|t| !env.contains_key(t)) {
+            if self.lacks_methods(module, &s.bounds, &env, q, span) {
+                return Err(());
+            }
             return self.cannot_infer(q, &s.tparams, &env, span);
         }
         let id = self.instantiate_type(q, s.tparams.iter().map(|t| env[t].clone()).collect(), span)?;
@@ -315,6 +331,9 @@ impl<'a> Cx<'a> {
         };
         if types.len() != fields.len() {
             return Err(()); // a field type failed to resolve; already reported
+        }
+        if types.iter().any(|t| matches!(t, Ty::Struct(i) if self.unmet.contains(i))) {
+            return Err(()); // likewise
         }
         let mut out = vec![];
         for ((f, v), t) in fields.iter().zip(vals).zip(&types) {
@@ -389,7 +408,7 @@ impl<'a> Cx<'a> {
             ("hash", t) if *t != Ty::Unit => {
                 if let Some(why) = self.unhashable(t) {
                     let t = self.show(t);
-                    return self.err(Diag::error(span, format!("`{t}` cannot be hashed")).help(format!("it contains `{why}`; equal floats can have different bits")));
+                    return self.err(Diag::error(span, format!("`{t}` cannot be hashed")).help(if self.is_opaque(&why) { self.declare_as(&why, "Hash") } else { format!("it contains `{why}`; equal floats can have different bits") }));
                 }
                 (B::Hash, Ty::Int)
             }
@@ -404,7 +423,9 @@ impl<'a> Cx<'a> {
             ("float", Ty::Int) => (B::FloatOfInt, Ty::Float),
             ("float", Ty::Str) => (B::FloatOfStr, Ty::Float),
             ("byte", Ty::Int) => (B::ByteOfInt, Ty::Byte),
-            ("abs" | "min" | "max", Ty::Int | Ty::Float) => {
+            // `T: Number`
+            ("float", Ty::Struct(_)) if self.is_number(&t0) => (B::FloatOfInt, Ty::Float),
+            ("abs" | "min" | "max", t) if matches!(t, Ty::Int | Ty::Float) || self.is_number(t) => {
                 if let Some(b) = v.get(1).cloned() {
                     self.expect(&b, &t0, None)?;
                 }
@@ -449,6 +470,9 @@ impl<'a> Cx<'a> {
     pub(super) fn check_clonable(&mut self, t: &Ty, span: Span) -> R<()> {
         if let Some(n) = self.unclonable(t) {
             let t = self.show(t);
+            if self.is_opaque(&n) {
+                return self.err(Diag::error(span, format!("`{t}` cannot be cloned")).code("E07").help(self.declare_as(&n, "Clone")));
+            }
             return self.err(
                 Diag::error(span, format!("`{t}` cannot be cloned"))
                     .code("E07")
@@ -494,7 +518,9 @@ impl<'a> Cx<'a> {
             let prefix = format!("{}.", self.structs[i].origin);
             let hint = suggest(name, self.fn_decls.keys().filter_map(|k| k.strip_prefix(&prefix))).map(|h| format!("did you mean `{h}`?"));
             let mut d = Diag::error(ns, format!("`{}` has no method `{name}`", self.structs[i].name));
-            d.help = hint;
+            d.help = hint.or_else(|| {
+                self.opaque.contains_key(&i).then(|| format!("state what `{}` must have: an `interface` with `{name}`, as a constraint", self.structs[i].name))
+            });
             return self.err(d);
         }
         // (operation, needs exclusive access, parameter types, result)

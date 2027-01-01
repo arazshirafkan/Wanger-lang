@@ -1,0 +1,39 @@
+#! error[E04]: cannot move a `T` out of a list or struct
+#! constraint_recursive.wr:17:26
+#! why: the container owns the value and will free it; moving it out would free it twice
+#! help: use `.clone()` to copy it
+#! error[E09]: `Bad` does not satisfy `Comparable[Bad]`, which `biggest` requires
+#! constraint_recursive.wr:39:11
+#! why: its method `compare` is `def compare(self, other: Good) -> int`
+#! help: the interface needs `def compare(self, other: Bad) -> int`
+#! 2 errors found
+interface Grow:
+    def grow(self) -> Wrap[Self]
+
+struct Wrap[T: Grow]:
+    v: T
+
+    def grow(self) -> Wrap[Wrap[T]]:
+        return Wrap(Wrap(self.v))
+
+interface Comparable[T]:
+    def compare(self, other: T) -> int
+
+struct Good:
+    x: int
+
+    def compare(self, other: Good) -> int:
+        return self.x - other.x
+
+struct Bad:
+    x: int
+
+    def compare(self, other: Good) -> int:
+        return self.x - other.x
+
+def biggest[T: Comparable[T] + Clone](xs: List[T]) -> T:
+    return xs[0].clone()
+
+def main():
+    print(biggest([Good(1)]))
+    print(biggest([Bad(1)]))

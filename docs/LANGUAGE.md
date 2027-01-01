@@ -1,7 +1,7 @@
-# Language reference (0.2)
+# Language guide (0.3)
 
 Source files end in `.wr` and use spaces for indentation. Execution starts at `def main():`. The test suite
-runs every example below that has a `main`.
+runs every example below that has a `main`. The exact rules are in [SPECIFICATION.md](../SPECIFICATION.md).
 
 ## Types
 
@@ -80,10 +80,86 @@ def main():
     print(largest(s.items).unwrap(), largest([2.5, 1.5]))
 ```
 
-The body is checked for the types it is used with, as in C++ templates, and errors name the use. There is
-no way yet to state what a type parameter must support. A struct supports `<` if it has a method
-`def less(self, other: Self) -> bool`. `==` and hashing work on all values except that floats, and types
-with `drop`, cannot be hashed.
+### Constraints
+
+`[T: Order + Clone]` states what a type must support. Callers are then checked against the signature, and errors point at
+the call instead of into the body. The body is checked once by itself, even if nobody uses it.
+
+| Constraint | Allows | Types |
+|---|---|---|
+| `Equal` | `==` | all except `float4` |
+| `Order` | `<` | numbers, `byte`, `str`, types with `def less(self, other: T) -> bool` (`T` is the type itself) |
+| `Hash` | `hash`, keys of `Dict` and `Set` | all without floats inside |
+| `Clone` | `.clone()` | all without a `drop` type inside |
+| `Copy` | using a value after assigning it | numbers and types made only of them |
+| `Number` | `+ - *`, comparisons, `0`, `abs`, `min`, `max` | `int`, `float` |
+
+Declare your own with `interface`. A type satisfies it by having the methods; there is nothing to register.
+
+```python
+interface Account:
+    def balance(self) -> int
+    def deposit(mut self, cents: int)
+
+interface Ranked(Account, Clone): pass      # both, and clonable
+
+struct Savings:
+    owner: str
+    cents: int
+
+    def balance(self) -> int:
+        return self.cents
+
+    def deposit(mut self, cents: int):
+        self.cents += cents
+
+def pay_interest[A: Account](mut accounts: List[A], percent: int):
+    for mut a in accounts:
+        a.deposit(a.balance() * percent // 100)
+
+def richest[A: Ranked](accounts: List[A]) -> Option[A]:
+    best: Option[A] = None
+    most = -1
+    for a in accounts:
+        if a.balance() > most:
+            most = a.balance()
+            best = Some(a.clone())
+    return best
+
+def sum_of[T: Number](xs: List[T]) -> T:
+    total: T = 0
+    for x in xs:
+        total += x
+    return total
+
+def main():
+    accounts = [Savings("Ada", 1000), Savings("Bo", 2500)]
+    pay_interest(mut accounts, 10)
+    print(richest(accounts), sum_of([1, 2, 3]), sum_of([0.5, 0.25]))
+```
+
+A wrong call is reported where it is made:
+
+```python invalid E09
+interface Shape:
+    def area(self) -> float
+
+def total[T: Shape](xs: List[T]) -> float:
+    t = 0.0
+    for x in xs:
+        t += x.area()
+    return t
+
+def main():
+    print(total([1, 2]))
+```
+
+`where` puts a constraint on a single method, so that the type can also be used without it:
+`def copy_out(self) -> T where T: Clone:`. Interfaces can have type parameters: `T: Into[U]`. A complete program is
+[examples/inventory.wr](../examples/inventory.wr).
+
+Without any constraint, a generic body is checked for the types it is used with, as in C++ templates, and errors show
+the chain of uses. Prefer constraints for anything others call.
 
 ## Enums and `match`
 
@@ -137,7 +213,7 @@ def main():
   as the second argument.
 - `?` works on `Result` and on `Option`, in a function that returns the same kind. It is the only way an
   error leaves a function early, and it is visible at the call.
-- Ignoring a `Result` is a compile error.
+- Ignoring a `Result` is a warning.
 - `.unwrap()` and `.expect("why")` panic on an error. Also: `unwrap_or`, `is_ok`, `is_err`, `ok`, `err`;
   for `Option`: `is_some`, `is_none`, `ok_or("message")`.
 - `def main() -> Result[None]:` prints an error to standard error and exits with status 1.

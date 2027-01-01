@@ -1,0 +1,28 @@
+#! error[E09]: `A` does not satisfy `Into[int]`, which `all` requires
+#! constraint_infer.wr:25:21
+#! why: its method `convert` is `def convert(self) -> str`
+#! help: the interface needs `def convert(self) -> int`
+#! error[E09]: `int` does not satisfy `Into[U]`, which `all` requires
+#! constraint_infer.wr:27:10
+#! why: it has no method `convert`
+#! error[E09]: `A` does not satisfy `Into[float]`, which `all` requires
+#! constraint_infer.wr:28:10
+#! help: the interface needs `def convert(self) -> float`
+#! 3 errors found
+interface Into[U]:
+    def convert(self) -> U
+
+struct A:
+    x: int
+
+    def convert(self) -> str:
+        return "a"
+
+def all[T: Into[U], U](xs: List[T]) -> List[U]:
+    return [x.convert() for x in xs]
+
+def main():
+    ys: List[int] = all([A(1)])
+    print(ys)
+    zs = all([1])
+    ws = all[A, float]([A(1)])

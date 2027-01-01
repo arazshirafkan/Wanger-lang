@@ -11,13 +11,19 @@ pub(super) struct FnDecl<'a> {
     /// Declaration name of the type this is a method of.
     pub owner: Option<String>,
     pub tparams: &'a [String],
+    /// More names for types. Only used for methods required by an interface.
+    pub extra: Env,
 }
 
 pub(super) struct Body<'a> {
+    /// Declaration name.
+    pub q: String,
     pub module: usize,
     pub f: &'a ast::Func,
     pub env: Env,
     pub used_at: Option<Span>,
+    /// Body containing that use.
+    pub parent: Option<usize>,
 }
 
 /// Instantiations nested deeper than this come from a type or function that grows forever.
@@ -26,9 +32,26 @@ const MAX_TYPE_DEPTH: usize = 24;
 fn depth(cx: &Cx, t: &Ty) -> usize {
     match t {
         Ty::List(t) => 1 + depth(cx, t),
-        Ty::Struct(i) => 1 + cx.structs[*i].args.iter().map(|t| depth(cx, t)).max().unwrap_or(0),
+        Ty::Struct(i) => cx.depths[*i],
         _ => 0,
     }
+}
+
+/// `Pair[int, str]`. Long names are cut short: spelled out, `Pair[X, X]` doubles at every level.
+fn applied(cx: &Cx, base: &str, args: &[Ty]) -> String {
+    if args.is_empty() {
+        return base.into();
+    }
+    let long = format!("{base}[{}]", args.iter().map(|t| cx.show(t)).collect::<Vec<_>>().join(", "));
+    if long.len() <= 160 {
+        return long;
+    }
+    let short = |t: &Ty| match t {
+        Ty::Struct(i) if !cx.structs[*i].args.is_empty() => format!("{}[...]", display(&cx.structs[*i].origin)),
+        Ty::List(_) => "List[...]".into(),
+        t => cx.show(t),
+    };
+    format!("{base}[{}]", args.iter().map(short).collect::<Vec<_>>().join(", "))
 }
 
 pub(super) fn type_text(t: &TypeExpr) -> String {
@@ -40,7 +63,8 @@ pub(super) fn type_text(t: &TypeExpr) -> String {
 }
 
 impl<'a> Cx<'a> {
-    pub(super) fn declare(&mut self) {
+    /// Register all declarations.
+    pub(super) fn collect(&mut self) {
         let modules = self.modules;
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut dup = |cx: &mut Self, q: &str, name: &str, span: Span| {
@@ -65,9 +89,15 @@ impl<'a> Cx<'a> {
                     if !f.tparams.is_empty() {
                         self.diags.push(Diag::error(f.span, "methods cannot have type parameters of their own").help("use a generic function"));
                     }
-                    self.fn_decls.insert(format!("{q}.{}", f.name), FnDecl { module: mi, f, owner: Some(q.clone()), tparams: &s.tparams });
+                    self.check_bound_names(&f.bounds, &s.tparams, &format!("`{}`", s.name));
+                    self.fn_decls.insert(format!("{q}.{}", f.name), FnDecl { module: mi, f, owner: Some(q.clone()), tparams: &s.tparams, extra: Env::new() });
                 }
                 self.check_members(s);
+            }
+            for i in &m.interfaces {
+                let q = qualify(&m.name, &i.name);
+                dup(self, &q, &i.name, i.span);
+                self.ifaces.insert(q, (mi, i));
             }
             for (n, sp, e) in &m.consts {
                 let q = qualify(&m.name, n);
@@ -80,9 +110,16 @@ impl<'a> Cx<'a> {
             for f in &m.funcs {
                 let q = qualify(&m.name, &f.name);
                 dup(self, &q, &f.name, f.span);
-                self.fn_decls.insert(q, FnDecl { module: mi, f, owner: None, tparams: &f.tparams });
+                self.check_bound_names(&f.bounds, &f.tparams, &format!("`{}`", f.name));
+                self.fn_decls.insert(q, FnDecl { module: mi, f, owner: None, tparams: &f.tparams, extra: Env::new() });
             }
         }
+        self.collect_interfaces();
+    }
+
+    /// Specialize everything that has no type parameters.
+    pub(super) fn start(&mut self) {
+        let modules = self.modules;
         // Everything that is not generic is checked even if unused. The standard library is not.
         for m in &modules[..self.std] {
             for s in m.structs.iter().filter(|s| s.tparams.is_empty()) {
@@ -137,7 +174,7 @@ impl<'a> Cx<'a> {
             return name.to_string();
         }
         let q = qualify(self.mod_name(), name);
-        let known = |q: &str| self.fn_decls.contains_key(q) || self.type_decls.contains_key(q) || self.consts.contains_key(q);
+        let known = |q: &str| self.fn_decls.contains_key(q) || self.type_decls.contains_key(q) || self.consts.contains_key(q) || self.ifaces.contains_key(q);
         let std = format!("{STD}.{name}");
         // Names with a leading underscore are internal to the standard library.
         if !known(&q) && !name.starts_with('_') && known(&std) { std } else { q }
@@ -194,6 +231,12 @@ impl<'a> Cx<'a> {
             }
             return Ok(Ty::Struct(self.instantiate_type(&q, v, span)?));
         }
+        if self.ifaces.contains_key(&q) {
+            return self.err(
+                Diag::error(span, format!("`{n}` is an interface, not a type"))
+                    .help(format!("use it as a constraint, e.g. `def f[T: {n}](x: T)`; the function is then compiled for each type it is used with")),
+            );
+        }
         let known = ["int", "float", "bool", "byte", "str", "List", "float4"];
         let hint = suggest(n, known.into_iter().chain(self.type_decls.keys().map(|s| display(s))).chain(self.env.keys().map(|s| s.as_str())));
         let mut d = Diag::error(span, format!("unknown type `{n}`"));
@@ -204,6 +247,7 @@ impl<'a> Cx<'a> {
             "f64" | "double" => Some("the floating-point type is `float` (64-bit)".into()),
             "dict" => Some("the map type is `Dict[K, V]`".into()),
             "set" => Some("the set type is `Set[T]`".into()),
+            "Self" => Some("`Self` is only available in an `interface`; write the name of the type".into()),
             "Optional" => Some("write `Option[T]`".into()),
             _ => hint.map(|h| format!("did you mean `{h}`?")),
         };
@@ -260,20 +304,26 @@ impl<'a> Cx<'a> {
 
     pub(super) fn instantiate_type(&mut self, q: &str, args: Vec<Ty>, span: Span) -> R<usize> {
         let key = (q.to_string(), args.clone());
-        if let Some(i) = self.type_ids.get(&key) {
-            return Ok(*i);
+        if let Some(&i) = self.type_ids.get(&key) {
+            if self.unmet.contains(&i) {
+                return self.meets_constraints(i, span).map(|_| i);
+            }
+            return Ok(i);
         }
         self.too_deep(q, &args, span)?;
         let (module, s) = self.type_decls[q];
         let id = self.structs.len();
         self.type_ids.insert(key, id);
-        let mut name = display(q).to_string();
-        if !args.is_empty() {
-            name += &format!("[{}]", args.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", "));
+        let name = applied(self, display(q), &args);
+        self.depths.push(1 + args.iter().map(|t| depth(self, t)).max().unwrap_or(0));
+        if !s.bounds.is_empty() {
+            self.pending.push(Pending { id, at: span, within: self.building.clone() });
         }
-        self.structs.push(StructDef { name, origin: q.into(), args: args.clone(), span: s.span, fields: vec![], copy: false, variants: None, drop: None });
+        self.structs.push(StructDef { name: name.clone(), origin: q.into(), args: args.clone(), span: s.span, fields: vec![], copy: false, variants: None, drop: None });
         let env: Env = s.tparams.iter().cloned().zip(args.iter().cloned()).collect();
         self.nesting += 1;
+        // A definition being checked is not a use.
+        self.building.push((span, if span == s.span { String::new() } else { name }));
         let mut fields = vec![];
         for f in &s.fields {
             if let Ok(t) = self.ty_in(module, &env, &f.ty) {
@@ -300,7 +350,22 @@ impl<'a> Cx<'a> {
             self.structs[id].variants = Some(out);
         }
         self.structs[id].fields = fields;
+        self.building.pop();
         self.batch.push(id);
+        self.settle();
+        if self.unmet.contains(&id) { Err(()) } else { Ok(id) }
+    }
+
+    fn meets_constraints(&mut self, id: usize, at: Span) -> R<()> {
+        let (q, args) = (self.structs[id].origin.clone(), self.structs[id].args.clone());
+        let (module, s) = self.type_decls[&q];
+        let env: Env = s.tparams.iter().cloned().zip(args).collect();
+        self.require(module, &s.bounds, &env, &q, at)
+    }
+
+    /// Leave one level of type construction. At the outermost, all layouts are known and everything that
+    /// depends on them follows.
+    pub(super) fn settle(&mut self) {
         self.nesting -= 1;
         if self.nesting == 0 {
             let batch = std::mem::take(&mut self.batch);
@@ -317,8 +382,16 @@ impl<'a> Cx<'a> {
                     }
                 }
             }
+            while let Some(p) = self.pending.pop() {
+                let n = self.diags.len();
+                if self.meets_constraints(p.id, p.at).is_err() {
+                    for d in &mut self.diags[n..] {
+                        d.notes.extend(p.within.iter().rev().filter(|w| w.1.contains('[')).map(|(s, n)| (*s, format!("needed by this use of `{n}`"))));
+                    }
+                    self.unmet.insert(p.id);
+                }
+            }
         }
-        Ok(id)
     }
 
     fn has_drop(&self, i: usize) -> bool {
@@ -380,20 +453,28 @@ impl<'a> Cx<'a> {
         }
         let d = &self.fn_decls[q];
         let (module, f, tparams, owner) = (d.module, d.f, d.tparams, d.owner.clone());
+        let extra = d.extra.clone();
         self.too_deep(q, &args, used_at.unwrap_or(f.span))?;
-        let env: Env = tparams.iter().cloned().zip(args.iter().cloned()).collect();
+        let mut env: Env = tparams.iter().cloned().zip(args.iter().cloned()).collect();
+        env.extend(extra);
+        if !f.bounds.is_empty() {
+            self.require(module, &f.bounds, &env, q, used_at.unwrap_or(f.span))?;
+        }
         let self_ty = match owner {
             Some(o) => Some(self.instantiate_type(&o, args.clone(), f.span)?),
             None => None,
         };
-        let mut name = q.to_string();
-        if !args.is_empty() {
-            name += &format!("[{}]", args.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", "));
-        }
+        let name = applied(self, q, &args);
+        let first = self.diags.len();
         let saved = (self.module, std::mem::replace(&mut self.env, env.clone()));
         self.module = module;
         let sig = self.signature(name, f, self_ty);
         (self.module, self.env) = saved;
+        if let (false, Some(at)) = (env.is_empty(), used_at) {
+            for d in &mut self.diags[first..] {
+                d.notes.push((at, format!("needed by this use of `{}`", display(q))));
+            }
+        }
         // Resolving the signature may have instantiated this function already (through `drop`).
         if let Some(i) = self.fn_ids.get(&key) {
             return Ok(*i);
@@ -401,12 +482,12 @@ impl<'a> Cx<'a> {
         let id = self.sigs.len();
         self.fn_ids.insert(key, id);
         self.sigs.push(sig);
-        self.bodies.push(Body { module, f, env, used_at });
+        self.bodies.push(Body { q: q.into(), module, f, env, used_at, parent: self.current });
         Ok(id)
     }
 
     fn signature(&mut self, name: String, f: &ast::Func, self_ty: Option<usize>) -> Sig {
-        let is_extern = f.body.is_none();
+        let is_extern = f.body.is_none() && self_ty.is_none();
         let in_std = self.module == self.std;
         let mut params = vec![];
         for (i, p) in f.params.iter().enumerate() {
@@ -454,18 +535,38 @@ impl<'a> Cx<'a> {
     pub(super) fn unclonable(&self, t: &Ty) -> Option<String> {
         match t {
             Ty::List(t) => self.unclonable(t),
-            Ty::Struct(i) if self.has_drop(*i) => Some(self.structs[*i].name.clone()),
-            // Recursive types only recurse through lists of themselves; stop there.
-            Ty::Struct(i) => self.any_field(*i, &mut vec![], &|cx, t| matches!(t, Ty::Struct(k) if cx.has_drop(*k))),
+            Ty::Struct(i) => {
+                let bad = |cx: &Self, t: &Ty| matches!(t, Ty::Struct(k) if cx.has_drop(*k) || cx.unknown(*k, "Clone"));
+                if bad(self, t) { Some(self.show(t)) } else { self.any_field(*i, &mut vec![], &bad) }
+            }
             _ => None,
         }
     }
 
-    /// Why `==` or hashing is not available for this type, if so.
+    /// Is struct `i` a stand-in for a type parameter that nothing says satisfies `constraint`?
+    fn unknown(&self, i: usize, constraint: &str) -> bool {
+        self.opaque.get(&i).is_some_and(|known| !known.iter().any(|g| display(&g.0) == constraint && g.0.starts_with(STD)))
+    }
+
+    /// Why `==` is not available for this type, if so.
+    pub(super) fn incomparable(&self, t: &Ty) -> Option<String> {
+        let bad = |cx: &Self, t: &Ty| matches!(t, Ty::Struct(k) if cx.unknown(*k, "Equal"));
+        match t {
+            Ty::Float4 | Ty::Unit => Some(self.show(t)),
+            Ty::List(e) if **e == Ty::Float4 => None,
+            Ty::List(e) => self.incomparable(e),
+            t if bad(self, t) => Some(self.show(t)),
+            Ty::Struct(i) => self.any_field(*i, &mut vec![], &bad),
+            _ => None,
+        }
+    }
+
+    /// Why hashing is not available for this type, if so.
     pub(super) fn unhashable(&self, t: &Ty) -> Option<String> {
-        let bad = |_: &Self, t: &Ty| matches!(t, Ty::Float | Ty::Float4);
+        let bad = |cx: &Self, t: &Ty| matches!(t, Ty::Float | Ty::Float4) || matches!(t, Ty::Struct(k) if cx.unknown(*k, "Hash"));
         match t {
             Ty::List(t) => self.unhashable(t),
+            t if bad(self, t) => Some(self.show(t)),
             Ty::Struct(i) => self.any_field(*i, &mut vec![], &bad),
             t => bad(self, t).then(|| self.show(t)),
         }

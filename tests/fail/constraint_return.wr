@@ -1,0 +1,14 @@
+#! error: unknown type `Missing`
+#! constraint_return.wr:6:17
+#! error: unknown type `Missing2`
+#! constraint_return.wr:9:17
+#! 2 errors found
+def broken() -> Missing:
+    return 1
+
+def rejected(x: Missing2) -> int:
+    return x.size + len(x)
+
+def main():
+    x = broken()
+    print(x)
