@@ -1,0 +1,4 @@
+#! cannot modify `s` while it is borrowed
+def main():
+    s = "hello"
+    s += s[1:]

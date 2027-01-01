@@ -1,0 +1,25 @@
+#! `File` cannot be cloned
+#! `Holder` cannot be cloned
+#! two copies would release the same resource twice
+#! `drop` is called automatically
+#! cannot move a `str` out of a list or struct
+#! `List[File]` cannot be cloned
+struct File:
+    name: str
+
+    def drop(mut self):
+        pass
+
+struct Holder:
+    files: List[File]
+
+def main():
+    f = File("a")
+    c = f.clone()
+    f.drop()
+    n = f.name
+    h = Holder([File("b")])
+    k = h.clone()
+    fs = [File("x")]
+    part = fs[0:1]
+    many = [File("y")] * 3

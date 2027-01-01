@@ -1,0 +1,12 @@
+#! `TcpStream` cannot be built from its parts
+#! `_fd` is internal to `TcpListener`
+#! `_keys` is internal to `Dict[int, int]`
+#! `_grow` is internal to `Dict[int, int]`
+def steal(l: TcpListener) -> int:
+    return l._fd
+
+def main():
+    s = TcpStream(1)
+    d: Dict[int, int] = Dict()
+    d._keys.append(1)
+    d._grow()

@@ -1,0 +1,9 @@
+#! panic: integer overflow
+#! at iteration 2
+def main():
+    xs = [0, 0, 0, 0]
+    big = 4611686018427387904
+    for i in range(4):
+        if i == 2:
+            eprint(f"at iteration {i}")
+        xs[i] = i * big

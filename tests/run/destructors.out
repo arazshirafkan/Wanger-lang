@@ -1,0 +1,22 @@
+drop a
+Ok(0)
+drop b
+drop a
+Err(not a valid int: "x")
+consume conditional
+drop conditional
+end of maybe_move
+end of maybe_move
+drop conditional
+drop old
+drop x
+list made
+matched
+drop optional
+drop item 1
+drop item 2
+end of main new
+drop z
+drop x2
+drop y
+drop new

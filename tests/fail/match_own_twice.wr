@@ -1,0 +1,14 @@
+#! `m` was moved and can no longer be used
+#! the new owner may already have freed it
+enum M:
+    Text(s: str)
+    Empty
+
+def main():
+    m = M.Text("a")
+    match own m:
+        case Text(s):
+            print(s)
+        case Empty:
+            pass
+    print(m)

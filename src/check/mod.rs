@@ -1,32 +1,72 @@
 //! Name resolution, type inference and lowering to HIR.
+mod call;
+mod decl;
+
 use crate::ast::{self, Arg, BinOp, Conv, TypeExpr};
-use crate::diag::{suggest, Diag, Span};
+use crate::diag::{suggest, Diag, Level, Span};
 use crate::hir::*;
-use std::collections::HashMap;
+use decl::{Body, FnDecl};
+use std::collections::{HashMap, HashSet};
 
 /// `Err(())` means a diagnostic was already recorded.
 type R<T> = Result<T, ()>;
+/// Type parameters in scope.
+type Env = HashMap<String, Ty>;
 
 const BUILTINS: &[&str] = &[
     "print", "len", "range", "str", "int", "float", "byte", "float4", "sqrt", "sin", "cos", "exp", "log", "pow",
     "floor", "abs", "min", "max", "read_file", "write_file", "args", "clock",
 ];
+/// Added after 0.1, so programs may still define their own functions with these names.
+const SOFT_BUILTINS: &[&str] = &["hash", "panic"];
+
+/// Name of the module holding the standard library; not a valid identifier, so it cannot clash.
+pub const STD: &str = "<std>";
+const OPTION: &str = "<std>.Option";
+const RESULT: &str = "<std>.Result";
+const NOTHING: &str = "<std>.Nothing";
+const ERROR: &str = "<std>.Error";
+const DICT: &str = "<std>.Dict";
+const SET: &str = "<std>.Set";
+
+const PARAM: &str = "a parameter (read-only by default)";
+const LOOP_VAR: &str = "a loop variable";
+const BINDING: &str = "a read-only view of the matched value";
 
 enum Operand {
     Place(Place),
     Value(Expr),
 }
 
+impl Operand {
+    fn ty(&self) -> Ty {
+        match self {
+            Operand::Place(p) => p.ty().clone(),
+            Operand::Value(v) => v.ty.clone(),
+        }
+    }
+}
+
 struct Cx<'a> {
     modules: &'a [ast::Module],
-    structs: Vec<StructDef>,
-    struct_ids: HashMap<String, usize>,
-    sigs: Vec<Sig>,
-    fn_ids: HashMap<String, usize>,
+    /// Index of the standard library module (the last one).
+    std: usize,
+    type_decls: HashMap<String, (usize, &'a ast::Struct)>,
+    fn_decls: HashMap<String, FnDecl<'a>>,
     consts: HashMap<String, &'a ast::Expr>,
+    structs: Vec<StructDef>,
+    type_ids: HashMap<(String, Vec<Ty>), usize>,
+    sigs: Vec<Sig>,
+    fn_ids: HashMap<(String, Vec<Ty>), usize>,
+    /// Parallel to `sigs`.
+    bodies: Vec<Body<'a>>,
+    /// Types being laid out together, and how deep the recursion is.
+    batch: Vec<usize>,
+    nesting: usize,
     diags: Vec<Diag>,
     // Per function:
     module: usize,
+    env: Env,
     locals: Vec<Local>,
     scopes: Vec<HashMap<String, LocalId>>,
     /// Names whose scope already ended, for better "not defined" errors.
@@ -41,16 +81,29 @@ fn qualify(module: &str, name: &str) -> String {
     if module.is_empty() { name.to_string() } else { format!("{module}.{name}") }
 }
 
+/// Declaration name as the user writes it.
+fn display(q: &str) -> &str {
+    q.strip_prefix(STD).map_or(q, |r| &r[1..])
+}
+
+/// The last module must be the standard library.
 pub fn check(modules: &[ast::Module], test_mode: bool) -> (Program, Vec<Diag>) {
     let mut cx = Cx {
         modules,
+        std: modules.len() - 1,
+        type_decls: HashMap::new(),
+        fn_decls: HashMap::new(),
+        consts: HashMap::new(),
         structs: vec![],
-        struct_ids: HashMap::new(),
+        type_ids: HashMap::new(),
         sigs: vec![],
         fn_ids: HashMap::new(),
-        consts: HashMap::new(),
+        bodies: vec![],
+        batch: vec![],
+        nesting: 0,
         diags: vec![],
         module: 0,
+        env: Env::new(),
         locals: vec![],
         scopes: vec![],
         ended: HashMap::new(),
@@ -58,24 +111,53 @@ pub fn check(modules: &[ast::Module], test_mode: bool) -> (Program, Vec<Diag>) {
         ret: Ty::Unit,
         loops: vec![],
     };
-    let mut bodies = vec![];
-    cx.declare(&mut bodies);
-    let mut funcs: Vec<Option<Func>> = vec![];
-    for (id, (module, f)) in bodies.iter().enumerate() {
-        cx.module = *module;
-        funcs.push(f.body.as_ref().map(|b| cx.func(id, f, b)));
-    }
-    let main = cx.fn_ids.get("main").copied();
+    cx.declare();
+    let main = cx.fn_ids.get(&("main".to_string(), vec![])).copied();
+    let mut report = None;
     if !test_mode {
         match main {
             None => cx.diags.push(
                 Diag::error(Span::default(), "no `main` function").help("add `def main():` as the program entry point"),
             ),
-            Some(m) if !cx.sigs[m].params.is_empty() || cx.sigs[m].ret != Ty::Unit => cx.diags.push(
-                Diag::error(cx.sigs[m].span, "`main` takes no parameters and returns nothing")
-                    .help("use `args()` to read command-line arguments"),
-            ),
-            _ => {}
+            Some(m) => {
+                let sig = cx.sigs[m].clone();
+                if sig.params.is_empty() && cx.origin(&sig.ret) == RESULT {
+                    let Ty::Struct(i) = sig.ret else { unreachable!() };
+                    let args = cx.structs[i].args.clone();
+                    report = cx.instantiate_fn(&format!("{STD}._report"), args, Some(sig.span)).ok();
+                } else if !sig.params.is_empty() || sig.ret != Ty::Unit {
+                    cx.diags.push(
+                        Diag::error(sig.span, "`main` takes no parameters and returns nothing or a `Result`")
+                            .help("use `args()` to read command-line arguments"),
+                    );
+                }
+            }
+        }
+    }
+    // Checking a body may add more specializations to the list.
+    let mut funcs: Vec<Option<Func>> = vec![];
+    while funcs.len() < cx.bodies.len() {
+        let id = funcs.len();
+        let b = &cx.bodies[id];
+        let (f, used_at) = (b.f, b.used_at);
+        cx.module = b.module;
+        cx.env = b.env.clone();
+        let n = cx.diags.len();
+        let generic = !cx.env.is_empty();
+        funcs.push(f.body.as_ref().map(|b| cx.func(id, f, b)));
+        let in_std = cx.module == cx.std;
+        if in_std {
+            let mut k = 0;
+            cx.diags.retain(|d| {
+                k += 1;
+                k <= n || d.level == Level::Error
+            });
+        }
+        if let (true, Some(at)) = (generic || in_std, used_at) {
+            let name = display(&cx.sigs[id].name).to_string();
+            for d in cx.diags[n..].iter_mut().filter(|d| d.level == Level::Error) {
+                d.notes.push((at, format!("needed by this use of `{name}`")));
+            }
         }
     }
     let tests = (0..cx.sigs.len())
@@ -84,231 +166,16 @@ pub fn check(modules: &[ast::Module], test_mode: bool) -> (Program, Vec<Diag>) {
             s.name.starts_with("test_") && !s.name.contains('.') && s.params.is_empty() && s.ret == Ty::Unit && !s.is_extern
         })
         .collect();
-    (Program { structs: cx.structs, sigs: cx.sigs, funcs, tests }, cx.diags)
+    // Different specializations of one body repeat the same findings.
+    let mut seen = HashSet::new();
+    cx.diags.retain(|d| seen.insert((d.span, d.msg.clone())));
+    (Program { structs: cx.structs, sigs: cx.sigs, funcs, report, tests }, cx.diags)
 }
 
 impl<'a> Cx<'a> {
     fn err<T>(&mut self, d: Diag) -> R<T> {
         self.diags.push(d);
         Err(())
-    }
-
-    // ---- declarations ----
-
-    fn declare(&mut self, bodies: &mut Vec<(usize, &'a ast::Func)>) {
-        let modules = self.modules;
-        let mut seen: HashMap<String, Span> = HashMap::new();
-        let mut dup = |cx: &mut Self, q: &str, name: &str, span: Span| {
-            if let Some(prev) = seen.insert(q.to_string(), span) {
-                cx.diags.push(Diag::error(span, format!("`{name}` is defined more than once")).note(prev, "first defined here"));
-            } else if BUILTINS.contains(&name) {
-                cx.diags.push(Diag::error(span, format!("`{name}` is a built-in function and cannot be redefined")));
-            }
-        };
-        for m in modules {
-            for s in &m.structs {
-                let q = qualify(&m.name, &s.name);
-                dup(self, &q, &s.name, s.span);
-                self.struct_ids.insert(q.clone(), self.structs.len());
-                self.structs.push(StructDef { name: q, span: s.span, fields: vec![], copy: false });
-            }
-            for (n, sp, e) in &m.consts {
-                let q = qualify(&m.name, n);
-                dup(self, &q, n, *sp);
-                if !matches!(e.kind, ast::Kind::Int(_) | ast::Kind::Float(_) | ast::Kind::Bool(_) | ast::Kind::Str(_)) {
-                    self.diags.push(Diag::error(e.span, "a `const` must be a literal"));
-                }
-                self.consts.insert(q, e);
-            }
-        }
-        for (mi, m) in modules.iter().enumerate() {
-            self.module = mi;
-            for s in &m.structs {
-                let id = self.struct_ids[&qualify(&m.name, &s.name)];
-                let mut fields: Vec<(String, Ty)> = vec![];
-                for (n, sp, t) in &s.fields {
-                    if fields.iter().any(|f| f.0 == *n) {
-                        self.diags.push(Diag::error(*sp, format!("field `{n}` is declared twice")));
-                    }
-                    if let Ok(t) = self.ty(t) {
-                        fields.push((n.clone(), t));
-                    }
-                }
-                if s.fields.is_empty() {
-                    self.diags.push(Diag::error(s.span, format!("struct `{}` has no fields", s.name)));
-                }
-                self.structs[id].fields = fields;
-            }
-        }
-        // By-value recursion would give the struct infinite size.
-        for id in 0..self.structs.len() {
-            let mut stack = vec![id];
-            let mut seen = vec![false; self.structs.len()];
-            while let Some(s) = stack.pop() {
-                for (_, t) in &self.structs[s].fields {
-                    if let Ty::Struct(n) = t {
-                        if *n == id {
-                            seen[id] = true;
-                        } else if !seen[*n] {
-                            seen[*n] = true;
-                            stack.push(*n);
-                        }
-                    }
-                }
-            }
-            if seen[id] {
-                let (n, sp) = (self.structs[id].name.clone(), self.structs[id].span);
-                self.diags.push(
-                    Diag::error(sp, format!("struct `{n}` contains itself by value"))
-                        .help(format!("store children in a `List[{n}]`, which lives on the heap")),
-                );
-                // Break the cycle so later phases terminate.
-                self.structs[id].fields.retain(|f| !matches!(f.1, Ty::Struct(_)));
-            }
-        }
-        // A struct is copyable iff all its fields are (least fixpoint from "all copyable").
-        for s in &mut self.structs {
-            s.copy = true;
-        }
-        loop {
-            let mut changed = false;
-            for i in 0..self.structs.len() {
-                if self.structs[i].copy && !self.structs[i].fields.iter().all(|f| is_copy(&self.structs, &f.1)) {
-                    self.structs[i].copy = false;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        for (mi, m) in modules.iter().enumerate() {
-            self.module = mi;
-            for f in &m.funcs {
-                let q = qualify(&m.name, &f.name);
-                dup(self, &q, &f.name, f.span);
-                self.signature(q, f, None);
-                bodies.push((mi, f));
-            }
-            for s in &m.structs {
-                let sq = qualify(&m.name, &s.name);
-                let id = self.struct_ids[&sq];
-                for f in &s.methods {
-                    let q = format!("{sq}.{}", f.name);
-                    if let Some(prev) = self.fn_ids.get(&q) {
-                        let prev = self.sigs[*prev].span;
-                        self.diags.push(
-                            Diag::error(f.span, format!("method `{}` is defined more than once", f.name))
-                                .note(prev, "first defined here"),
-                        );
-                    }
-                    self.signature(q, f, Some(id));
-                    bodies.push((mi, f));
-                }
-            }
-        }
-    }
-
-    fn signature(&mut self, q: String, f: &ast::Func, self_ty: Option<usize>) {
-        let is_extern = f.body.is_none();
-        let mut params = vec![];
-        for (i, p) in f.params.iter().enumerate() {
-            let t = match (&p.ty, self_ty) {
-                (Some(t), _) => self.ty(t).unwrap_or(Ty::Unit),
-                (None, Some(id)) if i == 0 => Ty::Struct(id),
-                _ => {
-                    self.diags.push(Diag::error(p.span, "`self` is only allowed as the first parameter of a method"));
-                    Ty::Unit
-                }
-            };
-            if params.iter().any(|(n, _, _): &(String, _, _)| *n == p.name) {
-                self.diags.push(Diag::error(p.span, format!("parameter `{}` is declared twice", p.name)));
-            }
-            if is_extern && (p.conv != Conv::Borrow || !matches!(t, Ty::Int | Ty::Float | Ty::Bool | Ty::Byte)) {
-                self.diags.push(
-                    Diag::error(p.span, "extern functions can only take `int`, `float`, `bool` and `byte` by value")
-                        .help("wrap richer C APIs in a small C shim with a scalar interface"),
-                );
-            }
-            params.push((p.name.clone(), p.conv, t));
-        }
-        if self_ty.is_some() && f.params.first().map_or(true, |p| p.ty.is_some()) {
-            self.diags.push(
-                Diag::error(f.span, format!("method `{}` must take `self` first", f.name))
-                    .help("use `self` to read, `mut self` to modify, `own self` to consume"),
-            );
-        }
-        let ret = f.ret.as_ref().map_or(Ty::Unit, |t| self.ty(t).unwrap_or(Ty::Unit));
-        if is_extern && !matches!(ret, Ty::Unit | Ty::Int | Ty::Float | Ty::Bool | Ty::Byte) {
-            self.diags.push(Diag::error(f.span, "extern functions can only return scalars or nothing"));
-        }
-        self.fn_ids.insert(q.clone(), self.sigs.len());
-        self.sigs.push(Sig { name: q, span: f.span, params, ret, is_extern });
-    }
-
-    fn mod_name(&self) -> &'a str {
-        &self.modules[self.module].name
-    }
-
-    /// Resolve `name` or `module.name` from the current module.
-    fn qualified(&self, name: &str) -> String {
-        match name.split_once('.') {
-            Some(_) => name.to_string(),
-            None => qualify(self.mod_name(), name),
-        }
-    }
-    fn is_module(&self, n: &str) -> bool {
-        self.modules[self.module].imports.iter().any(|i| i.0 == n)
-    }
-
-    fn ty(&mut self, t: &TypeExpr) -> R<Ty> {
-        match t {
-            TypeExpr::List(e) => Ok(Ty::List(Box::new(self.ty(e)?))),
-            TypeExpr::Name(n, span) => Ok(match n.as_str() {
-                "int" => Ty::Int,
-                "float" => Ty::Float,
-                "bool" => Ty::Bool,
-                "byte" => Ty::Byte,
-                "str" => Ty::Str,
-                "float4" => Ty::Float4,
-                _ => {
-                    if let Some((m, _)) = n.split_once('.') {
-                        if !self.is_module(m) {
-                            return self.err(Diag::error(*span, format!("module `{m}` is not imported")).help(format!("add `import {m}`")));
-                        }
-                    }
-                    if let Some(id) = self.struct_ids.get(&self.qualified(n)) {
-                        return Ok(Ty::Struct(*id));
-                    }
-                    let known = ["int", "float", "bool", "byte", "str", "List", "float4"];
-                    let hint = suggest(n, known.into_iter().chain(self.struct_ids.keys().map(|s| s.as_str())));
-                    let mut d = Diag::error(*span, format!("unknown type `{n}`"));
-                    d.help = match n.as_str() {
-                        "list" => Some("the list type is `List[T]`, e.g. `List[int]`".into()),
-                        "string" | "String" => Some("the string type is `str`".into()),
-                        "i64" | "i32" | "long" => Some("the integer type is `int` (64-bit)".into()),
-                        "f64" | "double" => Some("the floating-point type is `float` (64-bit)".into()),
-                        "dict" | "Dict" => Some("maps are not implemented yet; see docs/ROADMAP.md".into()),
-                        _ => hint.map(|h| format!("did you mean `{h}`?")),
-                    };
-                    return self.err(d);
-                }
-            }),
-        }
-    }
-
-    fn show(&self, t: &Ty) -> String {
-        match t {
-            Ty::Unit => "nothing".into(),
-            Ty::Int => "int".into(),
-            Ty::Float => "float".into(),
-            Ty::Bool => "bool".into(),
-            Ty::Byte => "byte".into(),
-            Ty::Float4 => "float4".into(),
-            Ty::Str => "str".into(),
-            Ty::List(e) => format!("List[{}]", self.show(e)),
-            Ty::Struct(i) => self.structs[*i].name.clone(),
-        }
     }
 
     // ---- functions and scopes ----
@@ -325,13 +192,13 @@ impl<'a> Cx<'a> {
         for (p, (n, conv, t)) in f.params.iter().zip(&sig.params) {
             let by_ref = *conv == Conv::Mut || (*conv == Conv::Borrow && !t.is_scalar());
             let storage = if by_ref { Storage::Ref } else { Storage::Owned };
-            let imm = (*conv == Conv::Borrow).then_some("a parameter (read-only by default)");
+            let imm = (*conv == Conv::Borrow).then_some(PARAM);
             let l = self.local(n, t.clone(), p.span, storage, imm);
             self.locals[l].read = true;
             params.push(l);
         }
         let out = self.stmts(body);
-        if sig.ret != Ty::Unit && !diverges(&out) && self.diags.iter().all(|d| d.level != crate::diag::Level::Error) {
+        if sig.ret != Ty::Unit && !diverges(&out) && self.diags.iter().all(|d| d.level != Level::Error) {
             self.diags.push(
                 Diag::error(f.span, format!("`{}` must return `{}` on every path", f.name, self.show(&sig.ret)))
                     .label("some path reaches the end without `return`"),
@@ -417,13 +284,29 @@ impl<'a> Cx<'a> {
                     }
                 }
                 let v = self.value(e, None)?;
-                if !matches!(e.kind, ast::Kind::Call(..)) {
+                if !matches!(e.kind, ast::Kind::Call(..) | ast::Kind::Try(_)) {
                     return self.err(Diag::error(e.span, "this expression has no effect").help("did you mean to assign or `return` it?"));
+                }
+                if self.origin(&v.ty) == RESULT {
+                    self.diags.push(
+                        Diag::warning(e.span, "this `Result` is ignored, so a failure would go unnoticed")
+                            .help("propagate it with `?`, `match` on it, or assign it to `_ignored`"),
+                    );
                 }
                 StmtKind::Expr(v)
             }
             S::Assert(e) => StmtKind::Assert(self.cond(e)?),
             S::Assign { target, ty, value } => {
+                if let (ast::Kind::Index(b, k), None) = (&target.kind, ty) {
+                    if self.peek_ty(b).is_some_and(|t| self.origin(&t) == DICT) {
+                        let recv = self.operand(b, None)?;
+                        let Ty::Struct(i) = recv.ty() else { unreachable!() };
+                        let targs = self.structs[i].args.clone();
+                        let args = [&**k, value].map(|v| Arg { name: None, is_mut: false, value: v.clone() });
+                        let call = self.invoke(&format!("{DICT}.set"), Some((recv, b.span)), &args, Some(targs), None, s.span)?;
+                        return Ok(Some(StmtKind::Expr(call)));
+                    }
+                }
                 let new = match &target.kind {
                     ast::Kind::Name(n) if ty.is_some() || self.lookup(n).is_none() => Some(n),
                     _ => None,
@@ -541,6 +424,7 @@ impl<'a> Cx<'a> {
                     k
                 }
             }
+            S::Match { on, conv, arms } => StmtKind::Match(self.match_stmt(on, *conv, arms)?),
             S::Return(e) => {
                 if self.loops.contains(&true) {
                     return self.err(Diag::error(s.span, "cannot `return` from inside `parallel for`"));
@@ -581,7 +465,7 @@ impl<'a> Cx<'a> {
         iter: &ast::Expr,
         body: &mut dyn FnMut(&mut Self) -> R<Vec<Stmt>>,
     ) -> R<StmtKind> {
-        const IMM: Option<&str> = Some("a loop variable");
+        const IMM: Option<&str> = Some(LOOP_VAR);
         if let ast::Kind::Call(c, args) = &iter.kind {
             if matches!(&c.kind, ast::Kind::Name(n) if n == "range" && self.lookup(n).is_none()) {
                 if is_mut {
@@ -616,13 +500,25 @@ impl<'a> Cx<'a> {
                 return Ok(StmtKind::ForRange { var: id, start, end, step, body: b? });
             }
         }
-        let list = if is_mut { self.place_mut(iter, "iterate mutably over", true)? } else { self.place_any(iter, None)? };
+        let mut list = if is_mut { self.place_mut(iter, "iterate mutably over", true)? } else { self.place_any(iter, None)? };
+        if let (Ty::Struct(i), false) = (list.ty().clone(), is_mut) {
+            let origin = self.structs[i].origin.clone();
+            if origin == DICT || origin == SET {
+                // Iterate over the keys in place. They are field 0 of `Dict`, which is field 0 of `Set`.
+                while let Ty::Struct(i) = *list.ty() {
+                    let t = self.structs[i].fields[0].1.clone();
+                    list.proj.push((Proj::Field(0), t));
+                }
+            } else if self.fn_decls.contains_key(&format!("{origin}.next")) {
+                return self.iterator_loop(var, iter, list, i, body);
+            }
+        }
         let Ty::List(elem) = list.ty().clone() else {
             let t = self.show(list.ty());
             let d = Diag::error(iter.span, format!("cannot iterate over `{t}`"));
             return self.err(match list.ty() {
                 Ty::Int => d.help("use `range(n)` to count"),
-                _ => d.help("`for` works on lists and `range(...)`"),
+                _ => d.help("`for` works on lists, dictionaries, sets, `range(...)` and types with `def next(mut self) -> Option[T]`"),
             });
         };
         self.push();
@@ -634,17 +530,193 @@ impl<'a> Cx<'a> {
         Ok(StmtKind::ForList { var: id, list, is_mut, body: b? })
     }
 
-    // ---- expressions ----
-
-    fn plain(&mut self, a: &Arg) -> R<()> {
-        if let Some((n, s)) = &a.name {
-            return self.err(Diag::error(*s, format!("unexpected named argument `{n}`")).help("only struct constructors take named arguments"));
+    /// `for x in it` for a user-defined iterator: repeat `match it.next()` until `None`.
+    fn iterator_loop(&mut self, var: &(String, Span), iter: &ast::Expr, it: Place, sid: usize, body: &mut dyn FnMut(&mut Self) -> R<Vec<Stmt>>) -> R<StmtKind> {
+        let span = iter.span;
+        let id = self.instantiate_fn(&format!("{}.next", self.structs[sid].origin), self.structs[sid].args.clone(), Some(span))?;
+        let sig = self.sigs[id].clone();
+        if self.origin(&sig.ret) != OPTION || sig.params.len() != 1 || sig.params[0].1 != Conv::Mut {
+            return self.err(Diag::error(sig.span, "to be used in `for`, this must be `def next(mut self) -> Option[T]:`").note(span, "iterated here"));
         }
-        if a.is_mut {
-            return self.err(Diag::error(a.value.span, "this argument is not modified by the callee; remove `mut`"));
-        }
-        Ok(())
+        let Ty::Struct(opt) = sig.ret else { unreachable!() };
+        let st = |kind| Stmt { kind, span };
+        let truth = || Expr { kind: Kind::Bool(true), ty: Ty::Bool, span };
+        let value = match it {
+            Place { root: Root::Temp(e), proj, .. } if proj.is_empty() => *e,
+            p => self.own(Operand::Place(p), span)?,
+        };
+        self.push();
+        let hidden = self.local("[iterator]", Ty::Struct(sid), span, Storage::Owned, None);
+        self.locals[hidden].read = true;
+        self.push();
+        let x = self.local(&var.0, self.structs[opt].args[0].clone(), var.1, Storage::Owned, None);
+        self.locals[x].read = true;
+        let b = body(self);
+        self.pop();
+        self.pop();
+        let recv = Place { root: Root::Local(hidden), proj: vec![], root_ty: Ty::Struct(sid), span };
+        let next = Expr { ty: Ty::Struct(sid), span, kind: Kind::BorrowMut(recv) };
+        let next = Expr { ty: Ty::Struct(opt), span, kind: Kind::Call { func: id, args: vec![next], recv_last: true } };
+        let arms = vec![
+            crate::hir::Arm { variant: Some(0), binds: vec![(x, 0)], body: b? },
+            crate::hir::Arm { variant: Some(1), binds: vec![], body: vec![st(StmtKind::Break)] },
+        ];
+        let step = st(StmtKind::Match(Match { on: MatchOn::Own(next), ty: opt, arms }));
+        let run = vec![st(StmtKind::Let(hidden, value)), st(StmtKind::While(truth(), vec![step]))];
+        Ok(StmtKind::If(truth(), run, vec![]))
     }
+
+    fn match_stmt(&mut self, on: &ast::Expr, conv: Option<Conv>, arms: &[ast::Arm]) -> R<Match> {
+        let on_hir = match conv {
+            Some(Conv::Mut) => MatchOn::Mut(self.place_mut(on, "match mutably on", true)?),
+            Some(_) => MatchOn::Own(self.value(on, None)?),
+            None => match self.operand(on, None)? {
+                Operand::Place(p) => MatchOn::Ref(p),
+                Operand::Value(v) => MatchOn::Own(v),
+            },
+        };
+        let t = match &on_hir {
+            MatchOn::Ref(p) | MatchOn::Mut(p) => p.ty().clone(),
+            MatchOn::Own(e) => e.ty.clone(),
+        };
+        let sid = match t {
+            Ty::Struct(i) if self.structs[i].variants.is_some() => i,
+            _ => {
+                let t = self.show(&t);
+                return self.err(Diag::error(on.span, format!("`match` works on enums, found `{t}`")).help("use `if` / `elif` to compare other values"));
+            }
+        };
+        if matches!(on_hir, MatchOn::Own(_)) && self.structs[sid].drop.is_some() {
+            return self.err(Diag::error(on.span, "cannot take apart a value whose type has a `drop` method").help("store it in a variable and match on that"));
+        }
+        let variants = self.structs[sid].variants.clone().unwrap();
+        let mut seen: Vec<Option<usize>> = vec![];
+        let mut out = vec![];
+        let mut failed = false;
+        for a in arms {
+            let (n, span) = &a.variant;
+            let k = if n == "_" {
+                if !a.binds.is_empty() {
+                    return self.err(Diag::error(*span, "`case _` matches every variant, so it cannot name fields"));
+                }
+                None
+            } else {
+                let q = self.structs[sid].origin.clone();
+                match self.variant_index(&q, n, *span) {
+                    Ok(k) => Some(k),
+                    Err(()) => {
+                        failed = true;
+                        continue;
+                    }
+                }
+            };
+            if seen.contains(&k) || seen.contains(&None) {
+                self.diags.push(Diag::error(*span, "this case can never run").label("already covered by an earlier case"));
+                failed = true;
+                continue;
+            }
+            seen.push(k);
+            self.push();
+            let mut binds = vec![];
+            if let Some(k) = k {
+                let fs = &variants[k].fields;
+                if a.binds.len() != fs.len() {
+                    let names = fs.iter().map(|f| f.0.clone()).collect::<Vec<_>>().join(", ");
+                    let d = Diag::error(*span, format!("`{n}` has {} field{}, but this case names {}", fs.len(), if fs.len() == 1 { "" } else { "s" }, a.binds.len()));
+                    self.diags.push(if fs.is_empty() { d } else { d.help(format!("write `case {n}({names}):`, with `_` for fields you do not need")) });
+                    failed = true;
+                }
+                for (i, ((bn, bs), (_, t, _))) in a.binds.iter().zip(fs).enumerate() {
+                    if bn == "_" {
+                        continue;
+                    }
+                    if self.scopes.last().unwrap().contains_key(bn) {
+                        self.diags.push(Diag::error(*bs, format!("`{bn}` is bound twice in this case")));
+                        failed = true;
+                    }
+                    let (storage, imm) = match &on_hir {
+                        MatchOn::Ref(_) if t.is_scalar() => (Storage::Owned, Some(BINDING)),
+                        MatchOn::Ref(_) => (Storage::Ref, Some(BINDING)),
+                        MatchOn::Mut(_) => (Storage::Ref, None),
+                        MatchOn::Own(_) => (Storage::Owned, None),
+                    };
+                    binds.push((self.local(bn, t.clone(), *bs, storage, imm), i));
+                }
+            }
+            let body = self.stmts(&a.body);
+            self.pop();
+            out.push(crate::hir::Arm { variant: k, binds, body });
+        }
+        if failed {
+            return Err(());
+        }
+        let missing: Vec<_> = (0..variants.len()).filter(|k| !seen.contains(&None) && !seen.contains(&Some(*k))).map(|k| format!("`{}`", variants[k].name)).collect();
+        if !missing.is_empty() {
+            return self.err(
+                Diag::error(on.span, format!("`match` does not handle {}", missing.join(", ")))
+                    .code("E08")
+                    .help("add the missing cases, or `case _:` for everything else"),
+            );
+        }
+        Ok(Match { on: on_hir, ty: sid, arms: out })
+    }
+
+    /// `x?`
+    fn try_expr(&mut self, x: &ast::Expr, span: Span) -> R<Operand> {
+        let v = self.value(x, None)?;
+        let origin = self.origin(&v.ty).to_string();
+        if origin != OPTION && origin != RESULT {
+            let t = self.show(&v.ty);
+            return self.err(Diag::error(x.span, format!("`?` needs a `Result` or an `Option`, found `{t}`")));
+        }
+        if self.loops.contains(&true) {
+            return self.err(Diag::error(span, "cannot use `?` inside `parallel for`").help("iterations run concurrently and cannot return from the function; store the `Result`s in a list"));
+        }
+        let (Ty::Struct(from), ret) = (v.ty.clone(), self.ret.clone()) else { unreachable!() };
+        let ret_ok = self.origin(&ret) == origin;
+        if !ret_ok {
+            let (kind, r) = (display(&origin).to_string(), self.show(&ret));
+            let d = Diag::error(span, format!("`?` would return a failed `{kind}`, but this function returns {}", if ret == Ty::Unit { "nothing".into() } else { format!("`{r}`") }));
+            return self.err(if origin == OPTION && self.origin(&ret) == RESULT {
+                d.help("turn the `Option` into a `Result` with `.ok_or(error)?`")
+            } else {
+                d.help(format!("declare `-> {kind}[...]`, or handle the failure here with `match` or `.unwrap_or(...)`"))
+            });
+        }
+        let Ty::Struct(to) = ret else { unreachable!() };
+        if origin == RESULT && self.structs[from].args[1] != self.structs[to].args[1] {
+            let (a, b) = (self.show(&self.structs[from].args[1]), self.show(&self.structs[to].args[1]));
+            return self.err(Diag::error(span, format!("this fails with `{a}`, but the function returns errors of type `{b}`")).help("convert the error in a `match`"));
+        }
+        let ty = self.structs[from].args[0].clone();
+        Ok(Operand::Value(Expr { kind: Kind::Try(Box::new(v), OnFail::Return(to)), ty, span }))
+    }
+
+    /// `d[key]` on a dictionary is the place `d.vals[slot of key]`.
+    fn dict_place(&mut self, mut p: Place, sid: usize, key: &ast::Expr, span: Span) -> R<Operand> {
+        // The dictionary is mentioned twice (lookup, then access), so naming it must not have effects.
+        let pure = |p: &Place| p.local().is_some() && p.proj.iter().all(|(pr, _)| match pr {
+            Proj::Field(_) => true,
+            Proj::Index(i) => matches!(&i.kind, Kind::Int(_)) || matches!(&i.kind, Kind::Copy(q) if q.local().is_some() && q.proj.iter().all(|(x, _)| matches!(x, Proj::Field(_)))),
+        });
+        if !pure(&p) {
+            return self.err(Diag::error(p.span, "index a dictionary through a variable").help("store this dictionary or index in a variable first, or use `.get(key)`"));
+        }
+        let (kt, vt) = (self.structs[sid].args[0].clone(), self.structs[sid].args[1].clone());
+        let k = self.arg_read(key, Some(&kt))?;
+        self.expect(&k, &kt, None)?;
+        let id = self.instantiate_fn(&format!("{DICT}.slot"), vec![kt, vt.clone()], Some(span))?;
+        let d = Expr { kind: Kind::Borrow(p.clone()), ty: Ty::Struct(sid), span: p.span };
+        let slot = Expr { kind: Kind::Call { func: id, args: vec![d, k], recv_last: true }, ty: Ty::Int, span };
+        let slot = builtin(Builtin::Found, vec![slot], Ty::Int, span, false);
+        let f = self.structs[sid].fields.iter().position(|f| f.0 == "_vals").unwrap();
+        p.proj.push((Proj::Field(f), Ty::List(Box::new(vt.clone()))));
+        p.proj.push((Proj::Index(slot), vt));
+        p.span = span;
+        Ok(Operand::Place(p))
+    }
+
+    // ---- expressions ----
 
     fn expect(&mut self, e: &Expr, want: &Ty, decl: Option<Span>) -> R<()> {
         if e.ty == *want {
@@ -676,6 +748,10 @@ impl<'a> Cx<'a> {
             },
             ast::Kind::Index(b, _) => match self.peek_ty(b)? {
                 Ty::List(t) => Some(*t),
+                t if self.origin(&t) == DICT => match t {
+                    Ty::Struct(i) => Some(self.structs[i].args[1].clone()),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,
@@ -710,10 +786,10 @@ impl<'a> Cx<'a> {
         if let Some(why) = loc.immutable {
             let n = &loc.name;
             let d = Diag::error(span, format!("cannot {what} `{n}`: it is {why}")).note(loc.span, "declared here");
-            return self.err(if why.starts_with("a param") {
-                d.help(format!("declare it `mut {n}` to modify the caller's value, or copy it into a new variable"))
-            } else {
-                d.help("use `for mut` to modify list elements in place")
+            return self.err(match why {
+                PARAM => d.help(format!("declare it `mut {n}` to modify the caller's value, or copy it into a new variable")),
+                LOOP_VAR => d.help("use `for mut` to modify list elements in place"),
+                _ => d.help("use `match mut` to modify the value in place"),
             });
         }
         Ok(p)
@@ -727,18 +803,26 @@ impl<'a> Cx<'a> {
 
     fn own(&mut self, o: Operand, span: Span) -> R<Expr> {
         let p = match o {
+            // A slice used as a value is a copy of that part.
+            Operand::Value(v) if matches!(v.kind, Kind::View(..)) => {
+                self.check_clonable(&v.ty, span)?;
+                let ty = v.ty.clone();
+                return Ok(builtin(Builtin::Clone, vec![v], ty, span, false));
+            }
             Operand::Value(v) => return Ok(v),
             Operand::Place(p) => p,
         };
         let ty = p.ty().clone();
         if is_copy(&self.structs, &ty) {
-            return Ok(Expr { kind: Kind::Copy(p), ty, span: span });
+            return Ok(Expr { kind: Kind::Copy(p), ty, span });
         }
         let t = self.show(&ty);
         if !p.proj.is_empty() {
             return self.err(
                 Diag::error(span, format!("cannot move a `{t}` out of a list or struct"))
+                    .code("E04")
                     .label("this would leave a hole behind")
+                    .why("the container owns the value and will free it; moving it out would free it twice")
                     .help("use `.clone()` to copy it"),
             );
         }
@@ -747,18 +831,27 @@ impl<'a> Cx<'a> {
             if loc.storage == Storage::Ref {
                 let n = loc.name.clone();
                 let d = Diag::error(span, format!("cannot move `{n}`: it is borrowed, not owned")).note(loc.span, "borrowed here");
-                let help = if loc.immutable == Some("a loop variable") || loc.immutable.is_none() {
-                    "use `.clone()` to copy it".to_string()
-                } else {
-                    format!("declare the parameter `own {n}` to take ownership, or use `{n}.clone()`")
+                let help = match loc.immutable {
+                    Some(PARAM) => format!("declare the parameter `own {n}` to take ownership, or use `{n}.clone()`"),
+                    Some(BINDING) => format!("use `match own ...` to take the value apart, or `{n}.clone()`"),
+                    _ => "use `.clone()` to copy it".to_string(),
                 };
-                return self.err(d.help(help));
+                return self.err(d.code("E03").why("the owner still uses this value and will free it").help(help));
             }
         }
-        Ok(Expr { kind: Kind::Move(p), ty, span: span })
+        Ok(Expr { kind: Kind::Move(p), ty, span })
     }
 
-        fn operand(&mut self, e: &ast::Expr, want: Option<&Ty>) -> R<Operand> {
+    /// Names starting with `_` in the standard library are not part of its interface.
+    fn check_private(&mut self, sid: usize, name: &str, span: Span) -> R<()> {
+        if self.module != self.std && name.starts_with('_') && self.structs[sid].origin.starts_with(STD) {
+            let t = self.structs[sid].name.clone();
+            return self.err(Diag::error(span, format!("`{name}` is internal to `{t}`")));
+        }
+        Ok(())
+    }
+
+    fn operand(&mut self, e: &ast::Expr, want: Option<&Ty>) -> R<Operand> {
         use ast::Kind as K;
         let val = |kind: Kind, ty: Ty| Ok(Operand::Value(Expr { kind, ty, span: e.span }));
         match &e.kind {
@@ -779,6 +872,8 @@ impl<'a> Cx<'a> {
             }
             K::Float(v) => val(Kind::Float(*v), Ty::Float),
             K::Bool(v) => val(Kind::Bool(*v), Ty::Bool),
+            // `s[i] == "x"`
+            K::Str(s) if want == Some(&Ty::Byte) && s.len() == 1 => val(Kind::Byte(s.as_bytes()[0]), Ty::Byte),
             K::Str(s) => val(Kind::Str(s.clone()), Ty::Str),
             K::FStr(ps) => {
                 let mut out = vec![];
@@ -799,6 +894,9 @@ impl<'a> Cx<'a> {
                 if self.poisoned.contains(n) {
                     return Err(());
                 }
+                if let Some((q, k)) = call::prelude_variant(n) {
+                    return self.construct(q, Some(k), &[], None, want, e.span).map(Operand::Value);
+                }
                 if let Some(c) = self.consts.get(&self.qualified(n)).copied() {
                     let mut c = c.clone();
                     c.span = e.span;
@@ -806,7 +904,50 @@ impl<'a> Cx<'a> {
                 }
                 self.undefined(n, e.span)
             }
+            K::Try(x) => self.try_expr(x, e.span),
+            K::TypeArgs(..) => self.err(Diag::error(e.span, "type arguments are only allowed in a call")),
+            K::In(negated, x, c) => {
+                let recv = self.operand(c, None)?;
+                let t = recv.ty();
+                let (q, targs) = match &t {
+                    Ty::List(_) => (format!("{STD}.list_contains"), None),
+                    Ty::Str => (format!("{STD}.str_contains"), None),
+                    Ty::Struct(i) => (format!("{}.contains", self.structs[*i].origin), Some(self.structs[*i].args.clone())),
+                    _ => (String::new(), None),
+                };
+                if !self.fn_decls.contains_key(&q) {
+                    let t = self.show(&t);
+                    return self.err(Diag::error(c.span, format!("`in` does not work on `{t}`")).help("it works on lists, strings, dictionaries, sets and types with a `contains` method"));
+                }
+                let arg = [Arg { name: None, is_mut: false, value: (**x).clone() }];
+                let v = self.invoke(&q, Some((recv, c.span)), &arg, targs, None, e.span)?;
+                self.expect(&v, &Ty::Bool, None)?;
+                Ok(Operand::Value(if *negated { Expr { kind: Kind::Not(Box::new(v)), ty: Ty::Bool, span: e.span } } else { v }))
+            }
+            K::Slice(b, lo, hi) => {
+                let base = self.arg_read(b, None)?;
+                if !matches!(base.ty, Ty::List(_) | Ty::Str) {
+                    let t = self.show(&base.ty);
+                    return self.err(Diag::error(b.span, format!("`{t}` cannot be sliced")));
+                }
+                let mut end = |x: &Option<Box<ast::Expr>>| -> R<Option<Box<Expr>>> {
+                    let Some(x) = x else { return Ok(None) };
+                    let v = self.value(x, None)?;
+                    self.expect(&v, &Ty::Int, None)?;
+                    if matches!(v.kind, Kind::Int(n) if n < 0) {
+                        return self.err(Diag::error(x.span, "negative slice bounds are not supported").help("use `len(x) - n`"));
+                    }
+                    Ok(Some(Box::new(v)))
+                };
+                let (lo, hi) = (end(lo)?, end(hi)?);
+                let ty = base.ty.clone();
+                val(Kind::View(Box::new(base), lo, hi), ty)
+            }
             K::Attr(b, f, fs) => {
+                if let Some(q) = self.enum_ref(b) {
+                    let k = self.variant_index(&q, f, *fs)?;
+                    return self.construct(&q, Some(k), &[], None, want, e.span).map(Operand::Value);
+                }
                 if let K::Name(m) = &b.kind {
                     if self.lookup(m).is_none() && self.is_module(m) {
                         if let Some(c) = self.consts.get(&format!("{m}.{f}")).copied() {
@@ -819,7 +960,9 @@ impl<'a> Cx<'a> {
                 }
                 let mut p = self.place_any(b, None)?;
                 let t = p.ty().clone();
-                if let Ty::Struct(i) = t {
+                if let (Ty::Struct(i), false) = (&t, matches!(&t, Ty::Struct(i) if self.structs[*i].variants.is_some())) {
+                    let i = *i;
+                    self.check_private(i, f, *fs)?;
                     if let Some(k) = self.structs[i].fields.iter().position(|x| x.0 == *f) {
                         p.proj.push((Proj::Field(k), self.structs[i].fields[k].1.clone()));
                         p.span = e.span;
@@ -828,7 +971,7 @@ impl<'a> Cx<'a> {
                 }
                 let mut d = Diag::error(*fs, format!("`{}` has no field `{f}`", self.show(&t)));
                 if let Ty::Struct(i) = t {
-                    if self.fn_ids.contains_key(&format!("{}.{f}", self.structs[i].name)) {
+                    if self.fn_decls.contains_key(&format!("{}.{f}", self.structs[i].origin)) {
                         d.help = Some(format!("`{f}` is a method; call it with `{f}()`"));
                     } else {
                         d.help = suggest(f, self.structs[i].fields.iter().map(|x| x.0.as_str())).map(|h| format!("did you mean `{h}`?"));
@@ -839,6 +982,9 @@ impl<'a> Cx<'a> {
             K::Index(b, i) => {
                 let mut p = self.place_any(b, None)?;
                 let t = p.ty().clone();
+                if let (Ty::Struct(sid), true) = (&t, self.origin(&t) == DICT) {
+                    return self.dict_place(p, *sid, i, e.span);
+                }
                 let ix = self.value(i, None)?;
                 self.expect(&ix, &Ty::Int, None)?;
                 if let Kind::Int(v) = ix.kind {
@@ -956,12 +1102,12 @@ impl<'a> Cx<'a> {
         if let Some(s) = self.ended.get(n) {
             d = d.note(*s, "declared here, inside a block that has ended")
                 .help(format!("give `{n}` an initial value before the block"));
-        } else if self.fn_ids.contains_key(&self.qualified(n)) || BUILTINS.contains(&n) {
+        } else if self.fn_decls.contains_key(&self.qualified(n)) || BUILTINS.contains(&n) {
             d = d.help(format!("`{n}` is a function; functions are not values yet, so call it directly"));
         } else {
             let prefix = qualify(self.mod_name(), "");
-            let fns = self.fn_ids.keys().chain(self.consts.keys()).chain(self.struct_ids.keys());
-            let fns = fns.filter_map(|k| k.strip_prefix(&prefix)).filter(|k| !k.contains('.'));
+            let fns = self.fn_decls.keys().chain(self.consts.keys()).chain(self.type_decls.keys());
+            let fns = fns.filter_map(|k| k.strip_prefix(&prefix).or(k.strip_prefix(STD).map(|k| &k[1..]))).filter(|k| !k.contains('.') && !k.starts_with('_'));
             let locals = self.scopes.iter().flat_map(|s| s.keys().map(|k| k.as_str()));
             d.help = suggest(n, locals.chain(fns).chain(BUILTINS.iter().copied())).map(|h| format!("did you mean `{h}`?"));
         }
@@ -1003,6 +1149,7 @@ impl<'a> Cx<'a> {
             let v = self.value(&items[0], et.as_ref())?;
             let n = self.value(r, None)?;
             self.expect(&n, &Ty::Int, None)?;
+            self.check_clonable(&v.ty, items[0].span)?;
             let ty = Ty::List(Box::new(v.ty.clone()));
             return Ok(Expr { kind: Kind::Repeat(Box::new(v), Box::new(n)), ty, span: e.span });
         }
@@ -1028,10 +1175,27 @@ impl<'a> Cx<'a> {
         } else if rv.ty == Ty::Float4 && lv.ty == Ty::Float {
             lv = builtin(Builtin::Splat4, vec![lv], Ty::Float4, l.span, false);
         }
+        if let (BinOp::Lt, Ty::Struct(i), true) = (op, &lv.ty, lv.ty == rv.ty) {
+            let q = format!("{}.less", self.structs[*i].origin);
+            if self.fn_decls.contains_key(&q) {
+                let id = self.instantiate_fn(&q, self.structs[*i].args.clone(), Some(e.span))?;
+                let g = &self.sigs[id];
+                let by_ref = |k: usize| g.params.get(k).is_some_and(|p| p.1 == Conv::Borrow && p.2 == lv.ty);
+                if g.params.len() != 2 || !by_ref(0) || !by_ref(1) || g.ret != Ty::Bool {
+                    let d = Diag::error(g.span, "to define `<`, this must be `def less(self, other: T) -> bool:`, with `T` the type itself");
+                    return self.err(d.note(e.span, "used here"));
+                }
+                return Ok(Expr { kind: Kind::Call { func: id, args: vec![lv, rv], recv_last: false }, ty: Ty::Bool, span: e.span });
+            }
+        }
         let ty = self.bin_ty(op, &lv.ty, &rv.ty, l.span, r.span, e.span)?;
         if lv.ty == Ty::Str {
             let b = if op == BinOp::Add { Builtin::StrCat } else { Builtin::StrCmp(op) };
             return Ok(builtin(b, vec![lv, rv], ty, e.span, false));
+        }
+        if !lv.ty.is_scalar() {
+            let eq = builtin(Builtin::Eq, vec![lv, rv], Ty::Bool, e.span, false);
+            return Ok(if op == BinOp::Eq { eq } else { Expr { kind: Kind::Not(Box::new(eq)), ty: Ty::Bool, span: e.span } });
         }
         Ok(Expr { kind: Kind::Bin(op, Box::new(lv), Box::new(rv)), ty, span: e.span })
     }
@@ -1046,6 +1210,7 @@ impl<'a> Cx<'a> {
                 Ty::Byte => op.is_cmp(),
                 Ty::Bool => matches!(op, Eq | Ne),
                 Ty::Str => op.is_cmp() || op == Add,
+                Ty::Struct(_) | Ty::List(_) => matches!(op, Eq | Ne),
                 _ => false,
             };
             if ok {
@@ -1065,311 +1230,11 @@ impl<'a> Cx<'a> {
             (_, Ty::Byte, Ty::Byte) => Some("convert with `int(...)` to do arithmetic on bytes".into()),
             (_, Ty::Bool, Ty::Bool) => Some("use `and` / `or` for logic".into()),
             (Add, Ty::Str, _) | (Add, _, Ty::Str) => Some("use an f-string, e.g. `f\"{x}\"`".into()),
+            (Lt, Ty::Struct(_), _) if l == r => Some("define `def less(self, other: ...) -> bool` in the type".into()),
             (Add, Ty::List(_), _) => Some("use `.append(...)` to grow a list".into()),
-            (Eq | Ne, Ty::Struct(_), _) | (Eq | Ne, Ty::List(_), _) => Some("compare fields or elements individually".into()),
             _ => None,
         };
         self.err(d)
-    }
-
-    // ---- calls ----
-
-    fn arity<T>(&mut self, name: &str, want: &str, found: usize, span: Span) -> R<T> {
-        self.err(Diag::error(span, format!("`{name}` takes {want}, found {found}")))
-    }
-
-    fn call(&mut self, e: &ast::Expr, c: &ast::Expr, args: &[Arg], want: Option<&Ty>) -> R<Expr> {
-        match &c.kind {
-            ast::Kind::Name(n) => {
-                if self.lookup(n).is_some() {
-                    return self.err(Diag::error(c.span, format!("`{n}` is a variable, not a function")));
-                }
-                let q = self.qualified(n);
-                if let Some(id) = self.fn_ids.get(&q) {
-                    return self.call_fn(*id, None, args, e.span);
-                }
-                if let Some(id) = self.struct_ids.get(&q) {
-                    return self.construct(*id, args, e.span);
-                }
-                if BUILTINS.contains(&n.as_str()) {
-                    return self.call_builtin(n, args, e.span, want);
-                }
-                self.undefined(n, c.span)
-            }
-            ast::Kind::Attr(b, name, ns) => {
-                if let ast::Kind::Name(m) = &b.kind {
-                    if self.lookup(m).is_none() && self.is_module(m) {
-                        let q = format!("{m}.{name}");
-                        if let Some(id) = self.fn_ids.get(&q) {
-                            return self.call_fn(*id, None, args, e.span);
-                        }
-                        if let Some(id) = self.struct_ids.get(&q) {
-                            return self.construct(*id, args, e.span);
-                        }
-                        return self.err(Diag::error(*ns, format!("module `{m}` has no function `{name}`")));
-                    }
-                }
-                self.method(e.span, b, name, *ns, args)
-            }
-            _ => self.err(Diag::error(c.span, "this is not callable")),
-        }
-    }
-
-    fn call_fn(&mut self, id: usize, recv: Option<(Operand, Span)>, args: &[Arg], span: Span) -> R<Expr> {
-        let sig = self.sigs[id].clone();
-        let skip = recv.is_some() as usize;
-        if args.len() + skip != sig.params.len() {
-            let n = sig.params.len() - skip;
-            let list: Vec<_> = sig.params[skip..].iter().map(|(n, _, t)| format!("{n}: {}", self.show(t))).collect();
-            return self.err(
-                Diag::error(span, format!("`{}` takes {n} argument{}, found {}", sig.name, if n == 1 { "" } else { "s" }, args.len()))
-                    .note(sig.span, format!("defined as ({})", list.join(", "))),
-            );
-        }
-        let mut out = vec![];
-        for (a, (pn, conv, t)) in args.iter().zip(&sig.params[skip..]) {
-            if let Some((n, s)) = &a.name {
-                return self.err(Diag::error(*s, format!("unexpected named argument `{n}`")).help("only struct constructors take named arguments"));
-            }
-            if *conv == Conv::Mut && !a.is_mut {
-                return self.err(
-                    Diag::error(a.value.span, format!("`{}` modifies `{pn}`; the call must say so", sig.name))
-                        .help("write `mut` before the argument"),
-                );
-            }
-            if *conv != Conv::Mut && a.is_mut {
-                return self.err(Diag::error(a.value.span, format!("`{}` does not modify `{pn}`; remove `mut`", sig.name)));
-            }
-            let v = match conv {
-                Conv::Borrow => self.arg_read(&a.value, Some(t))?,
-                Conv::Own => self.value(&a.value, Some(t))?,
-                Conv::Mut => {
-                    let p = self.place_mut(&a.value, "modify", true)?;
-                    Expr { ty: p.ty().clone(), kind: Kind::BorrowMut(p), span: a.value.span }
-                }
-            };
-            self.expect(&v, t, None)?;
-            out.push(v);
-        }
-        if let Some((o, rs)) = recv {
-            let v = match sig.params[0].1 {
-                Conv::Borrow => read(o, rs),
-                Conv::Own => self.own(o, rs)?,
-                Conv::Mut => self.exclusive(o, rs)?,
-            };
-            out.insert(0, v);
-        }
-        Ok(Expr { kind: Kind::Call { func: id, args: out, recv_last: skip == 1 }, ty: sig.ret, span })
-    }
-
-    fn exclusive(&mut self, o: Operand, span: Span) -> R<Expr> {
-        let p = match o {
-            Operand::Place(p) => p,
-            Operand::Value(v) => Place { root_ty: v.ty.clone(), span, root: Root::Temp(Box::new(v)), proj: vec![] },
-        };
-        let p = self.writable(p, span, "modify")?;
-        Ok(Expr { ty: p.ty().clone(), kind: Kind::BorrowMut(p), span })
-    }
-
-    fn construct(&mut self, id: usize, args: &[Arg], span: Span) -> R<Expr> {
-        let fields = self.structs[id].fields.clone();
-        let name = self.structs[id].name.clone();
-        let named = args.iter().any(|a| a.name.is_some());
-        let mut vals: Vec<Option<Expr>> = vec![None; fields.len()];
-        if args.len() > fields.len() {
-            return self.arity(&name, &format!("{} fields", fields.len()), args.len(), span);
-        }
-        for (i, a) in args.iter().enumerate() {
-            let k = match &a.name {
-                Some((n, s)) => match fields.iter().position(|f| f.0 == *n) {
-                    Some(k) => k,
-                    None => {
-                        let mut d = Diag::error(*s, format!("`{name}` has no field `{n}`"));
-                        d.help = suggest(n, fields.iter().map(|f| f.0.as_str())).map(|h| format!("did you mean `{h}`?"));
-                        return self.err(d);
-                    }
-                },
-                None if named => return self.err(Diag::error(a.value.span, "name either all fields or none")),
-                None => i,
-            };
-            // Fields are evaluated and stored in declaration order.
-            if named && k != i {
-                return self.err(
-                    Diag::error(a.name.as_ref().unwrap().1, "named fields must be in declaration order")
-                        .help(format!("expected `{}` here", fields[i].0)),
-                );
-            }
-            if a.is_mut {
-                return self.err(Diag::error(a.value.span, "`mut` is not allowed here"));
-            }
-            let v = self.value(&a.value, Some(&fields[k].1))?;
-            self.expect(&v, &fields[k].1, None)?;
-            vals[k] = Some(v);
-        }
-        let missing: Vec<_> = fields.iter().zip(&vals).filter(|(_, v)| v.is_none()).map(|(f, _)| format!("`{}`", f.0)).collect();
-        if !missing.is_empty() {
-            return self.err(Diag::error(span, format!("missing {} in `{name}(...)`", missing.join(", "))));
-        }
-        Ok(Expr { kind: Kind::Struct(id, vals.into_iter().flatten().collect()), ty: Ty::Struct(id), span })
-    }
-
-    fn call_builtin(&mut self, n: &str, args: &[Arg], span: Span, want: Option<&Ty>) -> R<Expr> {
-        use Builtin as B;
-        if n == "print" {
-            return self.err(Diag::error(span, "`print` returns nothing and must be a statement of its own"));
-        }
-        if n == "range" {
-            return self.err(Diag::error(span, "`range` is only allowed in `for ... in range(...)`")
-                .help("use `[i for i in range(n)]` to build a list"));
-        }
-        for a in args {
-            self.plain(a)?;
-        }
-        let lit_float = matches!(n, "sqrt" | "sin" | "cos" | "exp" | "log" | "pow" | "floor" | "float4" | "float");
-        let mut v = vec![];
-        for a in args {
-            // `min(x, 0)` with float x: literals follow the first argument.
-            let prev = v.first().map(|e: &Expr| e.ty.clone());
-            let w = if lit_float { Some(Ty::Float) } else if matches!(n, "min" | "max" | "abs") { prev.or(want.cloned()) } else { None };
-            v.push(self.arg_read(&a.value, w.as_ref())?);
-        }
-        let n_args = match n {
-            "args" | "clock" => 0,
-            "pow" | "min" | "max" | "write_file" => 2,
-            "float4" if v.len() == 4 => 4,
-            _ => 1,
-        };
-        if v.len() != n_args {
-            return self.arity(n, &format!("{n_args} argument{}", if n_args == 1 { "" } else { "s" }), v.len(), span);
-        }
-        let t0 = v.first().map_or(Ty::Unit, |e| e.ty.clone());
-        let (op, ret) = match (n, &t0) {
-            ("len", Ty::List(_)) => (B::LenList, Ty::Int),
-            ("len", Ty::Str) => (B::LenStr, Ty::Int),
-            ("str", t) if *t != Ty::Unit => {
-                let kind = Kind::Format(vec![FmtPart::Val(v.pop().unwrap(), t0, None)]);
-                return Ok(Expr { kind, ty: Ty::Str, span });
-            }
-            ("int", Ty::Float) => (B::IntOfFloat, Ty::Int),
-            ("int", Ty::Byte | Ty::Bool) => (B::IntOfByte, Ty::Int),
-            ("int", Ty::Str) => (B::IntOfStr, Ty::Int),
-            ("int", Ty::Int) | ("float", Ty::Float) => return Ok(v.pop().unwrap()),
-            ("float", Ty::Int) => (B::FloatOfInt, Ty::Float),
-            ("float", Ty::Str) => (B::FloatOfStr, Ty::Float),
-            ("byte", Ty::Int) => (B::ByteOfInt, Ty::Byte),
-            ("abs" | "min" | "max", Ty::Int | Ty::Float) => {
-                if let Some(b) = v.get(1).cloned() {
-                    self.expect(&b, &t0, None)?;
-                }
-                (if n == "abs" { B::Abs } else if n == "min" { B::Min } else { B::Max }, t0.clone())
-            }
-            ("args", _) => (B::Args, Ty::List(Box::new(Ty::Str))),
-            ("clock", _) => (B::Clock, Ty::Float),
-            ("read_file", _) => {
-                self.expect(&v[0].clone(), &Ty::Str, None)?;
-                (B::ReadFile, Ty::Str)
-            }
-            ("write_file", _) => {
-                for a in &v.clone() {
-                    self.expect(a, &Ty::Str, None)?;
-                }
-                (B::WriteFile, Ty::Unit)
-            }
-            _ if lit_float && n != "float" => {
-                for a in &v.clone() {
-                    self.expect(a, &Ty::Float, None)?;
-                }
-                match n {
-                    "sqrt" => (B::Sqrt, Ty::Float),
-                    "sin" => (B::Sin, Ty::Float),
-                    "cos" => (B::Cos, Ty::Float),
-                    "exp" => (B::Exp, Ty::Float),
-                    "log" => (B::Log, Ty::Float),
-                    "pow" => (B::Pow, Ty::Float),
-                    "floor" => (B::Floor, Ty::Float),
-                    _ if n_args == 4 => (B::Make4, Ty::Float4),
-                    _ => (B::Splat4, Ty::Float4),
-                }
-            }
-            _ => {
-                let t = self.show(&t0);
-                return self.err(Diag::error(v[0].span, format!("`{n}` does not accept `{t}`")));
-            }
-        };
-        Ok(builtin(op, v, ret, span, false))
-    }
-
-    fn method(&mut self, span: Span, b: &ast::Expr, name: &str, ns: Span, args: &[Arg]) -> R<Expr> {
-        use Builtin as B;
-        let recv = self.operand(b, None)?;
-        let rt = match &recv {
-            Operand::Place(p) => p.ty().clone(),
-            Operand::Value(v) => v.ty.clone(),
-        };
-        if name == "clone" && args.is_empty() && !rt.is_scalar() {
-            if let Ty::Struct(i) = &rt {
-                if let Some(id) = self.fn_ids.get(&format!("{}.clone", self.structs[*i].name)) {
-                    return self.call_fn(*id, Some((recv, b.span)), args, span);
-                }
-            }
-            return Ok(builtin(B::Clone, vec![read(recv, b.span)], rt, span, true));
-        }
-        if let Ty::Struct(i) = rt {
-            let sname = self.structs[i].name.clone();
-            if let Some(id) = self.fn_ids.get(&format!("{sname}.{name}")) {
-                return self.call_fn(*id, Some((recv, b.span)), args, span);
-            }
-            let prefix = format!("{sname}.");
-            let hint = suggest(name, self.fn_ids.keys().filter_map(|k| k.strip_prefix(&prefix))).map(|h| format!("did you mean `{h}`?"));
-            let mut d = Diag::error(ns, format!("`{sname}` has no method `{name}`"));
-            d.help = hint;
-            return self.err(d);
-        }
-        for a in args {
-            self.plain(a)?;
-        }
-        // (operation, needs exclusive access, parameter types, result)
-        let list_el = if let Ty::List(t) = &rt { Some((**t).clone()) } else { None };
-        let (op, excl, params, ret): (B, bool, Vec<Ty>, Ty) = match (&rt, name) {
-            (Ty::List(t), "append") => (B::Append, true, vec![(**t).clone()], Ty::Unit),
-            (Ty::List(t), "pop") => (B::Pop, true, vec![], (**t).clone()),
-            (Ty::List(_), "clear") => (B::Clear, true, vec![], Ty::Unit),
-            (Ty::List(_), "swap") => (B::Swap, true, vec![Ty::Int, Ty::Int], Ty::Unit),
-            (Ty::List(_), "load4") if list_el == Some(Ty::Float) => (B::Load4, false, vec![Ty::Int], Ty::Float4),
-            (Ty::List(_), "store4") if list_el == Some(Ty::Float) => (B::Store4, true, vec![Ty::Int, Ty::Float4], Ty::Unit),
-            (Ty::Str, "slice") => (B::StrSlice, false, vec![Ty::Int, Ty::Int], Ty::Str),
-            (Ty::Str, "find") => (B::StrFind, false, vec![Ty::Str], Ty::Int),
-            (Ty::Str, "split") => (B::StrSplit, false, vec![Ty::Str], Ty::List(Box::new(Ty::Str))),
-            (Ty::Float4, "sum") => (B::Sum4, false, vec![], Ty::Float),
-            _ => {
-                let t = self.show(&rt);
-                let cands: &[&str] = match rt {
-                    Ty::List(_) => &["append", "pop", "clear", "swap", "clone", "load4", "store4"],
-                    Ty::Str => &["slice", "find", "split", "clone"],
-                    _ => &[],
-                };
-                let mut d = Diag::error(ns, format!("`{t}` has no method `{name}`"));
-                d.help = match name {
-                    "push" | "push_back" => Some("lists grow with `.append(...)`".into()),
-                    "len" | "size" | "length" => Some("use `len(x)`".into()),
-                    _ => suggest(name, cands.iter().copied()).map(|h| format!("did you mean `{h}`?")),
-                };
-                return self.err(d);
-            }
-        };
-        if args.len() != params.len() {
-            return self.arity(name, &format!("{} argument{}", params.len(), if params.len() == 1 { "" } else { "s" }), args.len(), span);
-        }
-        let mut out = vec![];
-        for (a, t) in args.iter().zip(&params) {
-            // `append` stores its argument, so it takes ownership; everything else reads.
-            let v = if op == B::Append { self.value(&a.value, Some(t))? } else { self.arg_read(&a.value, Some(t))? };
-            self.expect(&v, t, None)?;
-            out.push(v);
-        }
-        let recv = if excl { self.exclusive(recv, b.span)? } else { read(recv, b.span) };
-        out.insert(0, recv);
-        Ok(builtin(op, out, ret, span, true))
     }
 }
 
@@ -1384,7 +1249,7 @@ fn read(o: Operand, span: Span) -> Expr {
             let kind = if ty.is_scalar() { Kind::Copy(p) } else { Kind::Borrow(p) };
             Expr { ty, kind, span }
         }
-        Operand::Value(v) if v.ty.is_scalar() || v.ty == Ty::Unit => v,
+        Operand::Value(v) if v.ty.is_scalar() || v.ty == Ty::Unit || matches!(v.kind, Kind::View(..)) => v,
         Operand::Value(v) => borrow_temp(v),
     }
 }
@@ -1397,6 +1262,8 @@ fn diverges(b: &[Stmt]) -> bool {
     b.iter().any(|s| match &s.kind {
         StmtKind::Return(_) => true,
         StmtKind::If(_, a, b) => diverges(a) && diverges(b),
+        StmtKind::Match(m) => m.arms.iter().all(|a| diverges(&a.body)),
+        StmtKind::Expr(Expr { kind: Kind::Builtin { op: Builtin::Panic, .. }, .. }) => true,
         StmtKind::While(c, b) => matches!(c.kind, Kind::Bool(true)) && !has_break(b),
         _ => false,
     })
@@ -1406,6 +1273,7 @@ fn has_break(b: &[Stmt]) -> bool {
     b.iter().any(|s| match &s.kind {
         StmtKind::Break => true,
         StmtKind::If(_, a, b) => has_break(a) || has_break(b),
+        StmtKind::Match(m) => m.arms.iter().any(|a| has_break(&a.body)),
         _ => false,
     })
 }

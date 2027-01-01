@@ -1,0 +1,15 @@
+#! `a` was moved and can no longer be used
+#! `b` is moved here, in a previous iteration of the loop
+def eat(own s: str) -> Result[int]:
+    return Ok(len(s))
+
+def f() -> Result[int]:
+    a = "x" + str(1)
+    n = eat(a)?
+    b = "y" + str(2)
+    while n < 10:
+        n += eat(b)?
+    return Ok(n + len(a))
+
+def main():
+    print(f())

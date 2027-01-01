@@ -1,0 +1,9 @@
+#! panic: index 3 is out of bounds for length 3
+#! loop_bounds_late.wr:8
+#! (stdout) 0 1 2 
+def main():
+    xs = [5, 6, 7]
+    line = ""
+    for i in range(10):
+        xs[i] += 1
+        eprint(f"(stdout) 0 1 2 " if i == 2 else "")

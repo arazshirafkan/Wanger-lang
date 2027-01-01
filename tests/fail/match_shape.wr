@@ -1,0 +1,36 @@
+#! `match` does not handle `B`, `C`
+#! enum `E` has no variant `Aa`
+#! did you mean `A`?
+#! `A` has 1 field, but this case names 2
+#! this case can never run
+#! `match` works on enums, found `int`
+#! `E` is an enum; construct one of its variants
+enum E:
+    A(x: int)
+    B
+    C
+
+def main():
+    e = E.A(1)
+    match e:
+        case A(_):
+            pass
+    match e:
+        case Aa(_):
+            pass
+        case _:
+            pass
+    match e:
+        case A(_, _):
+            pass
+        case _:
+            pass
+    match e:
+        case _:
+            pass
+        case B:
+            pass
+    match 3:
+        case _:
+            pass
+    f = E(1)

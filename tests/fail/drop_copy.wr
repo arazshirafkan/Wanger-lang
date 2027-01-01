@@ -1,0 +1,12 @@
+#! `a` was moved and can no longer be used
+# Only scalars inside, but the destructor makes it an owner.
+struct Handle:
+    fd: int
+
+    def drop(mut self):
+        print(self.fd)
+
+def main():
+    a = Handle(3)
+    b = a
+    print(a.fd, b.fd)

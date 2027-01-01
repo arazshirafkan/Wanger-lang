@@ -1,0 +1,32 @@
+#! cannot modify `m` while it is borrowed
+#! cannot move `m` while it is borrowed
+#! cannot read `m` while it is being modified
+enum M:
+    Text(s: str)
+    Empty
+
+def eat(own m: M):
+    pass
+
+def main():
+    m = M.Text("heap" + str(1))
+    match m:
+        case Text(s):
+            m = M.Empty
+            print(s)
+        case Empty:
+            pass
+    match m:
+        case Text(s):
+            eat(m)
+            print(s)
+        case Empty:
+            pass
+
+def exclusive(mut m: M):
+    match mut m:
+        case Text(s):
+            print(m)
+            s += "x"
+        case Empty:
+            pass

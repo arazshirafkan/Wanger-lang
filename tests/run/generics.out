@@ -1,0 +1,3 @@
+Pair[str, int](first="one", second=1)
+Stack[str](items=["a", "b", "c"], limit=3) Stack[float](items=[2.0], limit=1)
+Pair[str, List[str]](first="n", second=["n"]) Pair[float, List[float]](first=1.5, second=[1.5])

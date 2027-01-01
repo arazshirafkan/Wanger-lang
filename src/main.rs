@@ -1,15 +1,6 @@
 //! `wanger`: command-line driver.
-mod ast;
-mod borrowck;
-mod check;
-mod codegen;
-mod diag;
-mod hir;
-mod lexer;
-mod parallel;
-mod parser;
-
-use diag::{Diag, Level, SourceMap, Span};
+use wanger::codegen::Options;
+use wanger::diag::{Level, SourceMap};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
@@ -37,6 +28,8 @@ options:
   --link LIB         link a C library (for `unsafe extern def`); repeatable
   --pgo-gen DIR      instrument; running the program writes profiles to DIR
   --pgo-use FILE     optimize with a profile merged by llvm-profdata
+  --target TRIPLE    compile for another platform (needs its C library and headers)
+  --no-loop-opt      keep every safety check inside loops, even if proven redundant
   --sanitize KIND    `address` or `thread`, for testing the compiler itself
 ";
 
@@ -50,6 +43,8 @@ struct Opts {
     pgo_gen: Option<String>,
     pgo_use: Option<String>,
     sanitize: Option<String>,
+    target: Option<String>,
+    no_loop_opt: bool,
     args: Vec<String>,
 }
 
@@ -71,6 +66,8 @@ fn parse_opts(mut it: impl Iterator<Item = String>) -> Opts {
         match a.as_str() {
             "--release" => o.release = true,
             "--native" => o.native = true,
+            "--no-loop-opt" => o.no_loop_opt = true,
+            "--target" => o.target = Some(val()),
             "-o" => o.out = Some(val()),
             "--link" => o.links.push(val()),
             "--pgo-gen" => o.pgo_gen = Some(val()),
@@ -120,7 +117,22 @@ fn real_main() -> i32 {
         }
         "src/main.wr".into()
     }));
-    let Some(ir) = compile(&file, &cmd, o.sanitize.as_deref()) else { return 1 };
+    let opt = Options {
+        sanitize: o.sanitize.clone(),
+        tests: cmd == "test",
+        loop_opt: o.release && !o.no_loop_opt,
+        x86: o.target.as_ref().map_or(cfg!(target_arch = "x86_64"), |t| t.starts_with("x86_64")),
+    };
+    let mut sm = SourceMap::default();
+    let (ir, diags) = wanger::compile(&file, &|p| std::fs::read_to_string(p).map_err(|e| e.to_string()), &opt, &mut sm);
+    for d in &diags {
+        eprintln!("{}", d.render(&sm));
+    }
+    let n = diags.iter().filter(|d| d.level == Level::Error).count();
+    if n > 0 {
+        eprintln!("{n} error{} found", if n == 1 { "" } else { "s" });
+    }
+    let Some(ir) = ir else { return 1 };
     match cmd.as_str() {
         "check" => return 0,
         "emit-ir" => {
@@ -169,67 +181,6 @@ fn default_output(file: &Path) -> PathBuf {
         return Path::new("build").join(name);
     }
     file.with_extension("")
-}
-
-/// Parse, check and lower `file` with its imports. Prints diagnostics; `None` on error.
-fn compile(file: &Path, cmd: &str, sanitize: Option<&str>) -> Option<String> {
-    let mut sm = SourceMap::default();
-    let mut mods: Vec<ast::Module> = vec![];
-    let mut diags: Vec<Diag> = vec![];
-    let dir = file.parent().unwrap_or(Path::new(""));
-    let mut todo: Vec<(String, PathBuf, Option<Span>)> = vec![(String::new(), file.to_path_buf(), None)];
-    while let Some((name, path, from)) = todo.pop() {
-        if mods.iter().any(|m| m.name == name) {
-            continue;
-        }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) if t.len() < (1 << 30) => t,
-            Ok(_) => fail("source file is too large"),
-            Err(e) => match from {
-                None => fail(format!("cannot read {}: {e}", path.display())),
-                Some(s) => {
-                    diags.push(Diag::error(s, format!("cannot import `{name}`")).label(format!("{}: {e}", path.display())));
-                    continue;
-                }
-            },
-        };
-        let i = sm.add(path.display().to_string(), text);
-        let f = &sm.files[i];
-        match parser::parse_module(&name, &f.text, f.base) {
-            Ok(m) => {
-                todo.extend(m.imports.iter().map(|(n, s)| (n.clone(), dir.join(format!("{n}.wr")), Some(*s))));
-                mods.push(m);
-            }
-            Err(d) => diags.push(d),
-        }
-    }
-    let mut ir = None;
-    if diags.is_empty() {
-        let test = cmd == "test";
-        let (prog, ds) = check::check(&mods, test);
-        diags.extend(ds);
-        if !has_errors(&diags) {
-            for f in prog.funcs.iter().flatten() {
-                diags.extend(borrowck::check(f));
-            }
-        }
-        if !has_errors(&diags) {
-            ir = Some(codegen::generate(&prog, &sm, sanitize, test));
-        }
-    }
-    diags.sort_by_key(|d| d.span);
-    for d in &diags {
-        eprintln!("{}", d.render(&sm));
-    }
-    let n = diags.iter().filter(|d| d.level == Level::Error).count();
-    if n > 0 {
-        eprintln!("{n} error{} found", if n == 1 { "" } else { "s" });
-    }
-    ir
-}
-
-fn has_errors(d: &[Diag]) -> bool {
-    d.iter().any(|d| d.level == Level::Error)
 }
 
 fn link(ir: &str, tmp: &Path, out: &Path, o: &Opts) -> Result<(), String> {

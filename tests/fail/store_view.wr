@@ -1,0 +1,6 @@
+#! expected `int`, found `str`
+#! cannot modify a temporary value
+def main():
+    xs = [1, 2, 3]
+    xs[0:2].append(4)
+    n: int = "ab"[0:1]

@@ -1,0 +1,4 @@
+#! panic: slice -1:2 is out of range for length 3
+def main():
+    a = -1
+    print("abc"[a:2])

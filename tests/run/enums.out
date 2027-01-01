@@ -1,0 +1,6 @@
+Add(args=[Num(value=5), Var(name="x"), Neg(arg=[Num(value=2)]), Zero])
+[A(x=1, y="one"), B(x="p", y="q", z=0.5), C(x=["u", "v"]), D]
+A 42 one!
+p 0.5
+u+v
+new

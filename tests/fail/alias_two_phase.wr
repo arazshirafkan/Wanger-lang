@@ -1,0 +1,18 @@
+#! cannot read `xs` while it is being modified
+#! cannot modify `xs` while it is being modified
+#! exclusive access starts here
+def f(mut a: List[int], b: List[int]):
+    a.append(b[0])
+
+def g(mut a: List[int], n: int):
+    a.append(n)
+
+def grow(mut a: List[int]) -> int:
+    a.append(1)
+    return 1
+
+def main():
+    xs = [1, 2]
+    f(mut xs, xs)
+    f(mut xs, xs[1:])
+    g(mut xs, grow(mut xs))

@@ -1,0 +1,26 @@
+#! `?` needs a `Result` or an `Option`, found `int`
+#! `?` would return a failed `Result`, but this function returns nothing
+#! turn the `Option` into a `Result` with `.ok_or(error)?`
+#! but the function returns errors of type `str`
+#! cannot use `?` inside `parallel for`
+def a() -> Result[int]:
+    x = 3
+    return Ok(x?)
+
+def b():
+    parse_int("1")?
+
+def c() -> Result[int]:
+    xs = [1]
+    return Ok(xs.index(1)?)
+
+def d() -> Result[int, str]:
+    return Ok(parse_int("1")?)
+
+def e() -> Result[None]:
+    parallel for i in range(3):
+        parse_int("1")?
+    return Ok()
+
+def main():
+    pass

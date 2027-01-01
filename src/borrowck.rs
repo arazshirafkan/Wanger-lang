@@ -17,6 +17,8 @@ struct Loan {
     local: LocalId,
     path: Vec<Path>,
     excl: bool,
+    /// Exclusive, but the call it is for has not started: others may still read.
+    pending: bool,
     span: Span,
 }
 
@@ -73,6 +75,14 @@ fn overlap(a: &[Path], b: &[Path]) -> bool {
     a.iter().zip(b).all(|(x, y)| x == y)
 }
 
+fn conflict(name: &str, what: &str, at: Span, c: &Loan) -> Diag {
+    Diag::error(at, format!("cannot {what} `{name}` while it is {}", if c.excl { "being modified" } else { "borrowed" }))
+        .code("E05")
+        .note(c.span, if c.excl { "exclusive access starts here" } else { "borrowed here" })
+        .why("the change could free or move the memory the other use still points to")
+        .help("compute the value into a variable before this statement or loop")
+}
+
 impl<'a> Ck<'a> {
     fn report(&mut self, d: Diag) {
         self.errs.entry((d.span, d.msg.clone())).or_insert(d);
@@ -82,6 +92,7 @@ impl<'a> Ck<'a> {
     fn place(&mut self, p: &Place, acc: Acc, loan: Option<bool>) {
         let l = match &p.root {
             Root::Temp(e) => {
+                // A view keeps what it was taken from borrowed, so its loan is left on the stack.
                 self.expr(e);
                 for (pr, _) in &p.proj {
                     if let Proj::Index(i) = pr {
@@ -96,7 +107,7 @@ impl<'a> Ck<'a> {
             if let Proj::Index(i) = pr {
                 // The list pointer is already loaded while the index is evaluated.
                 let m = self.loans.len();
-                self.loans.push(Loan { local: l, path: path(&p.proj[..k]), excl: false, span: p.span });
+                self.loans.push(Loan { local: l, path: path(&p.proj[..k]), excl: false, pending: false, span: p.span });
                 self.expr(i);
                 self.loans.truncate(m);
             }
@@ -106,9 +117,13 @@ impl<'a> Ck<'a> {
         if let (Some(at), false) = (self.st.moved.get(&l).copied(), whole_write) {
             let d = if at == p.span {
                 Diag::error(p.span, format!("`{name}` is moved here, in a previous iteration of the loop"))
+                    .code("E02")
+                    .why("the first iteration gives the value away, so there is nothing left for the second")
                     .help(format!("use `{name}.clone()`, or assign `{name}` a new value before the next iteration"))
             } else {
                 Diag::error(p.span, format!("`{name}` was moved and can no longer be used"))
+                    .code("E01")
+                    .why("the new owner may already have freed it")
                     .label("used here after the move")
                     .note(at, "ownership moved here")
                     .help(format!("use `{name}.clone()` at the move if you need both copies"))
@@ -117,15 +132,13 @@ impl<'a> Ck<'a> {
             return;
         }
         let pa = path(&p.proj);
-        if let Some(c) = self.loans.iter().find(|n| n.local == l && (n.excl || acc != Acc::Read) && overlap(&n.path, &pa)) {
+        if let Some(c) = self.loans.iter().find(|n| n.local == l && (n.excl && !n.pending || acc != Acc::Read) && overlap(&n.path, &pa)) {
             let what = match acc {
                 Acc::Read => "read",
                 Acc::Write => "modify",
                 Acc::Move => "move",
             };
-            let d = Diag::error(p.span, format!("cannot {what} `{name}` while it is {}", if c.excl { "being modified" } else { "borrowed" }))
-                .note(c.span, if c.excl { "exclusive access starts here" } else { "borrowed here" })
-                .help("compute the value into a variable before this statement or loop");
+            let d = conflict(name, what, p.span, c);
             self.report(d);
         }
         match acc {
@@ -138,16 +151,25 @@ impl<'a> Ck<'a> {
             _ => {}
         }
         if let Some(excl) = loan {
-            self.loans.push(Loan { local: l, path: pa, excl, span: p.span });
+            self.loans.push(Loan { local: l, path: pa, excl, pending: false, span: p.span });
         }
     }
 
-    /// Evaluate operands left to right; borrows among them stay active until the last one is done.
+    /// Evaluate operands left to right, then use them together.
     fn operands<'e>(&mut self, es: impl Iterator<Item = &'e Expr>) {
         let m = self.loans.len();
         for e in es {
             self.expr(e);
         }
+        // Whatever is still borrowed now is in use at the same time.
+        let held = &self.loans[m..];
+        let mut errs = vec![];
+        for x in held.iter().filter(|x| x.excl) {
+            for s in held.iter().filter(|s| !s.excl && s.local == x.local && overlap(&s.path, &x.path)) {
+                errs.push(conflict(&self.f.locals[x.local].name, "read", s.span, x));
+            }
+        }
+        errs.into_iter().for_each(|d| self.report(d));
         self.loans.truncate(m);
     }
 
@@ -157,8 +179,12 @@ impl<'a> Ck<'a> {
             Kind::Copy(p) => self.place(p, Acc::Read, None),
             Kind::Move(p) => self.place(p, Acc::Move, None),
             Kind::Borrow(p) => self.place(p, Acc::Read, Some(false)),
-            Kind::BorrowMut(p) => self.place(p, Acc::Write, Some(true)),
-            Kind::BorrowTemp(a) | Kind::Not(a) | Kind::Neg(a) => self.operands([&**a].into_iter()),
+            Kind::BorrowMut(p) => {
+                let m = self.loans.len();
+                self.place(p, Acc::Write, Some(true));
+                self.loans[m..].iter_mut().for_each(|l| l.pending = l.excl);
+            }
+            Kind::BorrowTemp(a) | Kind::Not(a) | Kind::Neg(a) | Kind::Try(a, _) => self.operands([&**a].into_iter()),
             Kind::Bin(_, a, b) | Kind::Repeat(a, b) => self.operands([&**a, &**b].into_iter()),
             Kind::Logic(_, a, b) => {
                 self.operands([&**a].into_iter());
@@ -174,7 +200,11 @@ impl<'a> Ck<'a> {
                 self.operands([&**b].into_iter());
                 self.st.join(&after);
             }
-            Kind::List(v) | Kind::Struct(_, v) => self.operands(v.iter()),
+            Kind::View(base, lo, hi) => {
+                self.expr(base);
+                lo.iter().chain(hi).for_each(|e| self.operands([&**e].into_iter()));
+            }
+            Kind::List(v) | Kind::Struct(_, v) | Kind::Variant(_, _, v) => self.operands(v.iter()),
             Kind::Call { args, recv_last, .. } | Kind::Builtin { args, recv_last, .. } => {
                 if *recv_last {
                     self.operands(args[1..].iter().chain(&args[..1]));
@@ -278,6 +308,28 @@ impl<'a> Ck<'a> {
                 let acc = if *is_mut { Acc::Write } else { Acc::Read };
                 self.place(list, acc, Some(*is_mut));
                 self.looped(false, &mut |ck| ck.stmts(body));
+            }
+            StmtKind::Match(m) => {
+                match &m.on {
+                    MatchOn::Mut(p) => self.place(p, Acc::Write, Some(true)),
+                    MatchOn::Ref(p) => {
+                        // Scalar fields are copied on entry. Only views into the value keep it borrowed.
+                        let views = m.arms.iter().flat_map(|a| &a.binds).any(|b| self.f.locals[b.0].storage == Storage::Ref);
+                        self.place(p, Acc::Read, views.then_some(false));
+                    }
+                    MatchOn::Own(e) => self.operands([e].into_iter()),
+                }
+                let before = self.st.clone();
+                let mut after = State { reach: false, moved: BTreeMap::new() };
+                for a in &m.arms {
+                    self.st = before.clone();
+                    a.binds.iter().for_each(|b| {
+                        self.st.moved.remove(&b.0);
+                    });
+                    self.stmts(&a.body);
+                    after.join(&self.st);
+                }
+                self.st = after;
             }
             StmtKind::Return(e) => {
                 if let Some(e) = e {

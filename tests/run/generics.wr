@@ -1,0 +1,78 @@
+struct Pair[A, B]:
+    first: A
+    second: B
+
+    def swapped(own self) -> Pair[B, A]:
+        # Fields cannot be moved out one by one, so copy.
+        return Pair(self.second.clone(), self.first.clone())
+
+struct Stack[T]:
+    items: List[T] = []
+    limit: int = 3
+
+    def push(mut self, own x: T) -> bool:
+        if len(self.items) >= self.limit:
+            return False
+        self.items.append(x)
+        return True
+
+    def len(self) -> int:
+        return len(self.items)
+
+struct Money:
+    cents: int
+
+    def less(self, other: Money) -> bool:
+        return self.cents < other.cents
+
+def largest[T](xs: List[T]) -> T:
+    best = 0
+    for i in range(1, len(xs)):
+        if xs[best] < xs[i]:
+            best = i
+    return xs[best].clone()
+
+def identity[T](own x: T) -> T:
+    return x
+
+def empty[T]() -> List[T]:
+    return []
+
+def nested[T](own x: T) -> Pair[T, List[T]]:
+    return Pair(x.clone(), [x])
+
+# Mutual recursion between specializations.
+def even[T](n: int, x: T) -> bool:
+    return True if n == 0 else odd(n - 1, x)
+
+def odd[T](n: int, x: T) -> bool:
+    return False if n == 0 else even(n - 1, x)
+
+def main():
+    p = Pair(1, "one")
+    assert p.first == 1 and p.second == "one"
+    q = p.swapped()
+    assert q.first == "one" and q.second == 1
+    print(q)
+    s: Stack[str] = Stack()
+    assert s.push("a") and s.push("b") and s.push("c") and not s.push("d")
+    assert len(s) == 3
+    t = Stack[float](limit=1)
+    assert t.push(2) and not t.push(3.5)
+    print(s, t)
+    assert largest([3, 9, 2]) == 9
+    assert largest([2.5, 1.5]) == 2.5
+    assert largest(["pear", "zebra", "apple"]) == "zebra"
+    assert largest([Money(5), Money(700), Money(20)]).cents == 700
+    assert identity[int](4) + len(identity("xyz")) == 7
+    e = empty[str]()
+    e.append("x")
+    assert len(e) == 1
+    f: List[float] = empty()
+    assert len(f) == 0
+    print(nested("n"), nested(1.5))
+    assert even(10, "x") and odd(7, 1)
+    # Structural equality of nested values.
+    assert Pair([1, 2], Pair("a", 1.5)) == Pair([1, 2], Pair("a", 1.5))
+    assert Pair([1, 2], 0) != Pair([1, 3], 0)
+    assert [[1], [2, 3]] == [[1], [2, 3]] and [[1], [2]] != [[1], [2, 3]]

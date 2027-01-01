@@ -5,7 +5,8 @@
 use crate::ast::{BinOp, Conv};
 use crate::diag::{SourceMap, Span};
 use crate::hir::*;
-use std::collections::{BTreeSet, HashMap};
+use crate::ranges::{self, Check};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 const PARALLEL_CHUNKS: usize = 256; // must match MAX_CHUNKS in runtime.c
@@ -13,6 +14,8 @@ const PARALLEL_CHUNKS: usize = 256; // must match MAX_CHUNKS in runtime.c
 const PRELUDE: &str = r#"%List = type { ptr, i64, i64 }
 declare void @wr_panic(ptr, ptr) cold noreturn nounwind
 declare void @wr_panic_bounds(i64, i64, ptr) cold noreturn nounwind
+declare void @wr_panic_slice(i64, i64, i64, ptr) cold noreturn nounwind
+declare void @wr_panic_str(ptr, ptr) cold noreturn nounwind
 declare noalias ptr @wr_alloc(i64, i64, i32) nounwind
 declare void @wr_grow(ptr, i64) nounwind
 declare void @wr_free_buf(ptr) nounwind
@@ -20,6 +23,10 @@ declare void @wr_list_clone(ptr, ptr, i64) nounwind
 declare void @wr_str_append(ptr, ptr, i64) nounwind
 declare void @wr_str_cat(ptr, ptr, ptr) nounwind
 declare i32 @wr_str_cmp(ptr, ptr) nounwind
+declare zeroext i8 @wr_str_eq(ptr, ptr) nounwind
+declare i64 @wr_hash_int(i64) nounwind
+declare i64 @wr_hash_str(ptr) nounwind
+declare i64 @wr_hash_mix(i64, i64) nounwind
 declare void @wr_str_slice(ptr, ptr, i64, i64, ptr) nounwind
 declare i64 @wr_str_find(ptr, ptr) nounwind
 declare void @wr_str_split(ptr, ptr, ptr, ptr) nounwind
@@ -103,9 +110,29 @@ enum Helper {
     Drop,
     Clone,
     Fmt,
+    Eq,
+    Hash,
+}
+
+#[derive(Default, Clone)]
+pub struct Options {
+    pub sanitize: Option<String>,
+    /// Call the `test_*` functions instead of `main`.
+    pub tests: bool,
+    /// Decide safety checks of inner loops before entering them (ranges.rs).
+    pub loop_opt: bool,
+    /// Target is x86-64.
+    pub x86: bool,
 }
 
 pub struct Gen<'a> {
+    opt: &'a Options,
+    /// Index expressions known to be in bounds, and operations known not to overflow, in the code
+    /// currently being emitted.
+    in_bounds: HashSet<*const Expr>,
+    no_overflow: HashSet<*const Expr>,
+    /// The current function contains `?`.
+    tries: bool,
     p: &'a Program,
     sm: &'a SourceMap,
     out: String,
@@ -118,8 +145,12 @@ pub struct Gen<'a> {
     locals: &'a [Local],
 }
 
-pub fn generate(p: &Program, sm: &SourceMap, sanitize: Option<&str>, test_mode: bool) -> String {
+pub fn generate(p: &Program, sm: &SourceMap, opt: &Options) -> String {
     let mut g = Gen {
+        opt,
+        in_bounds: HashSet::new(),
+        no_overflow: HashSet::new(),
+        tries: false,
         p,
         sm,
         out: String::new(),
@@ -139,13 +170,13 @@ pub fn generate(p: &Program, sm: &SourceMap, sanitize: Option<&str>, test_mode: 
                 let s = &p.sigs[i];
                 let name = s.name.rsplit('.').next().unwrap();
                 if externs.insert(name) {
-                    let ps: Vec<_> = s.params.iter().map(|p| abi(&p.2)).collect();
-                    let _ = writeln!(g.out, "declare {} @{name}({}) nounwind", abi(&s.ret), ps.join(", "));
+                    let ps: Vec<_> = s.params.iter().map(|(_, c, t)| if *c == Conv::Mut || !t.is_scalar() { "ptr".into() } else { abi(t) }).collect();
+                    let _ = writeln!(g.out, "declare {} @{name}({}) nounwind", abi_ret(&s.ret), ps.join(", "));
                 }
             }
         }
     }
-    g.entry(test_mode);
+    g.entry();
     while let Some((h, t)) = g.queue.pop() {
         g.helper(h, &t);
     }
@@ -156,8 +187,8 @@ pub fn generate(p: &Program, sm: &SourceMap, sanitize: Option<&str>, test_mode: 
     }
     m += &g.globals;
     m += &g.out;
-    let probe = if cfg!(target_arch = "x86_64") { " \"probe-stack\"=\"inline-asm\"" } else { "" };
-    let san = sanitize.map_or(String::new(), |s| format!(" sanitize_{s}"));
+    let probe = if opt.x86 { " \"probe-stack\"=\"inline-asm\"" } else { "" };
+    let san = opt.sanitize.as_ref().map_or(String::new(), |s| format!(" sanitize_{s}"));
     let _ = writeln!(m, "attributes #0 = {{ nounwind{san}{probe} }}");
     m += METADATA;
     m
@@ -174,8 +205,11 @@ fn lty(t: &Ty) -> String {
         Ty::Struct(i) => format!("%S{i}"),
     }
 }
-/// C ABI spelling for extern functions.
+/// C ABI spelling of an extern function's parameter. In return types the attribute comes first.
 fn abi(t: &Ty) -> String {
+    if matches!(t, Ty::Bool | Ty::Byte) { "i8 zeroext".into() } else { lty(t) }
+}
+fn abi_ret(t: &Ty) -> String {
     if matches!(t, Ty::Bool | Ty::Byte) { "zeroext i8".into() } else { lty(t) }
 }
 fn tbaa(t: &Ty) -> &'static str {
@@ -354,6 +388,8 @@ impl<'a> Gen<'a> {
             Helper::Drop => "drop",
             Helper::Clone => "clone",
             Helper::Fmt => "fmt",
+            Helper::Eq => "eq",
+            Helper::Hash => "hash",
         };
         format!("@wr.{k}.{}", mangle(t))
     }
@@ -365,6 +401,18 @@ impl<'a> Gen<'a> {
             self.f.scopes.last_mut().unwrap().drops.push((p.clone(), None, t.clone()));
         }
         p
+    }
+    /// Like `temp`, but the value can be taken back with `unspill`.
+    fn spill(&mut self, v: &str, t: &Ty) -> (String, String) {
+        let (p, f) = (self.alloca(&lty(t)), self.alloca("i1"));
+        self.store(t, v, &p);
+        self.ins(format!("store i1 true, ptr {f}"));
+        self.f.scopes.last_mut().unwrap().drops.push((p.clone(), Some(f.clone()), t.clone()));
+        (p, f)
+    }
+    fn unspill(&mut self, (p, f): (String, String), t: &Ty) -> String {
+        self.ins(format!("store i1 false, ptr {f}"));
+        self.load(t, &p)
     }
     fn declare(&mut self, l: LocalId, v: &str) {
         let t = self.locals[l].ty.clone();
@@ -392,6 +440,8 @@ impl<'a> Gen<'a> {
 
     fn func(&mut self, id: usize, f: &'a Func) {
         self.locals = &f.locals;
+        self.tries = false;
+        each_expr(&f.body, &mut |e| self.tries |= matches!(e.kind, Kind::Try(_, OnFail::Return(_))), &mut |_, _| {});
         self.begin();
         self.push();
         let mut ps = vec![];
@@ -414,9 +464,9 @@ impl<'a> Gen<'a> {
         self.finish(&format!("define internal {} @\"{}\"({}) #0", lty(&f.ret), fn_name(&f.name), ps.join(", ")));
     }
 
-    fn entry(&mut self, test_mode: bool) {
+    fn entry(&mut self) {
         self.begin();
-        if test_mode {
+        if self.opt.tests {
             for &t in &self.p.tests {
                 let name = &self.p.sigs[t].name;
                 let c = self.cstr(name.as_bytes());
@@ -424,6 +474,13 @@ impl<'a> Gen<'a> {
                 self.ins(format!("call void @\"{}\"()", fn_name(name)));
                 self.ins("call void @wr_test_ok()");
             }
+        } else if let Some(r) = self.p.report {
+            let t = self.p.sigs[r].params[0].2.clone();
+            self.push();
+            let v = self.def(format!("call {} @\"{}\"()", lty(&t), fn_name("main")));
+            let p = self.temp(&v, &t);
+            self.ins(format!("call void @\"{}\"(ptr {p})", fn_name(&self.p.sigs[r].name)));
+            self.pop();
         } else {
             self.ins(format!("call void @\"{}\"()", fn_name("main")));
         }
@@ -463,6 +520,149 @@ impl<'a> Gen<'a> {
         self.start(&done);
     }
 
+    /// `for i in from..to` over `body`. Safety checks that hold for the whole range are tested once, up
+    /// front; if any might fail, the loop runs with all its checks in place.
+    fn range_loop(&mut self, var: LocalId, from: &str, to: &str, body: &[Stmt]) {
+        let checks = if self.opt.loop_opt { ranges::plan(var, body, &self.p.structs) } else { vec![] };
+        if checks.is_empty() {
+            return self.plain_loop(var, from, to, body);
+        }
+        let (slow, done) = (self.label("checked"), self.label("loopend"));
+        let some = self.def(format!("icmp slt i64 {from}, {to}"));
+        self.require(&some, &slow);
+        let last = self.def(format!("sub nsw i64 {to}, 1"));
+        let mut seen = HashSet::new();
+        for c in &checks {
+            if seen.insert(ranges::key(c)) {
+                self.precheck(c, var, from, &last, &slow);
+            }
+        }
+        for c in &checks {
+            if c.list.is_some() {
+                self.in_bounds.insert(c.index);
+            }
+            walk_expr(c.index, &mut |e| {
+                self.no_overflow.insert(e);
+            }, &mut |_, _| {});
+        }
+        self.plain_loop(var, from, to, body);
+        self.in_bounds.clear();
+        self.no_overflow.clear();
+        self.br(&done);
+        self.start(&slow);
+        self.plain_loop(var, from, to, body);
+        self.br(&done);
+        self.start(&done);
+    }
+    fn plain_loop(&mut self, var: LocalId, from: &str, to: &str, body: &[Stmt]) {
+        self.count(from, to, &mut |g, i| {
+            g.push();
+            g.declare(var, i);
+            g.stmts(body);
+            g.pop();
+        });
+    }
+    /// Continue if `ok`, otherwise jump to `other`.
+    fn require(&mut self, ok: &str, other: &str) {
+        let l = self.label("holds");
+        self.cond_br(ok, &l, other);
+        self.start(&l);
+    }
+    fn precheck(&mut self, c: &Check, var: LocalId, first: &str, last: &str, slow: &str) {
+        let n = c.list.map(|(p, k)| {
+            let mut ptr = self.f.vars[&p.local().unwrap()].0.clone();
+            let mut t = &p.root_ty;
+            for (pr, next) in &p.proj[..k] {
+                ptr = match pr {
+                    Proj::Field(k) => {
+                        let Ty::Struct(s) = t else { unreachable!() };
+                        self.field(*s, &ptr, *k)
+                    }
+                    Proj::Index(i) => {
+                        let (i, n) = (self.probe(i, var, first, slow), self.len(&ptr));
+                        let ok = self.def(format!("icmp ult i64 {i}, {n}"));
+                        self.require(&ok, slow);
+                        let d = self.data(&ptr);
+                        self.def(format!("getelementptr inbounds {}, ptr {d}, i64 {i}", lty(next)))
+                    }
+                };
+                t = next;
+            }
+            self.len(&ptr)
+        });
+        for v in [first, last].into_iter().take(1 + c.varies as usize) {
+            let i = self.probe(c.index, var, v, slow);
+            let Some(n) = &n else { continue };
+            let ok = self.def(format!("icmp ult i64 {i}, {n}"));
+            self.require(&ok, slow);
+            if c.width > 1 {
+                let left = self.def(format!("sub i64 {n}, {i}"));
+                let ok = self.def(format!("icmp uge i64 {left}, {}", c.width));
+                self.require(&ok, slow);
+            }
+        }
+    }
+    /// Value of an index expression when the loop variable is `v`; jumps to `slow` if any step overflows.
+    fn probe(&mut self, e: &Expr, var: LocalId, v: &str, slow: &str) -> String {
+        match &e.kind {
+            Kind::Int(n) => n.to_string(),
+            Kind::Copy(p) if p.local() == Some(var) => v.to_string(),
+            Kind::Copy(p) => {
+                let p = self.place(p);
+                self.load(&Ty::Int, &p)
+            }
+            Kind::Builtin { args, .. } => {
+                let p = self.expr(&args[0]);
+                self.len(&p)
+            }
+            Kind::Bin(op, a, b) => {
+                let (a, b) = (self.probe(a, var, v, slow), self.probe(b, var, v, slow));
+                let op = match op {
+                    BinOp::Add | BinOp::WAdd => "add",
+                    BinOp::Sub | BinOp::WSub => "sub",
+                    _ => "mul",
+                };
+                let (v, ok) = self.overflowing(op, &a, &b);
+                self.require(&ok, slow);
+                v
+            }
+            _ => unreachable!("not an index expression"),
+        }
+    }
+
+    /// Run `f` for the active variant of enum `s` stored at `p`; the cases meet afterwards.
+    fn switch(&mut self, s: usize, p: &str, f: &mut dyn FnMut(&mut Self, usize)) {
+        let n = self.p.structs[s].variants.as_ref().unwrap().len();
+        let q = self.field(s, p, 0);
+        let tag = self.load(&Ty::Int, &q);
+        self.switch_to(&tag, &(0..n).map(Some).collect::<Vec<_>>(), &mut |g, k| f(g, k));
+    }
+    /// One case per entry of `cases`; `None` catches the rest.
+    fn switch_to(&mut self, tag: &str, cases: &[Option<usize>], f: &mut dyn FnMut(&mut Self, usize)) {
+        let ls: Vec<_> = cases.iter().map(|_| self.label("case")).collect();
+        let (end, other) = (self.label("endcase"), self.label("nocase"));
+        let table: String = cases.iter().zip(&ls).filter_map(|(c, l)| c.map(|c| format!(" i64 {c}, label %{l}"))).collect();
+        let default = cases.iter().position(|c| c.is_none()).map_or(&other, |k| &ls[k]);
+        self.ins(format!("switch i64 {tag}, label %{default} [{table} ]"));
+        if default == &other {
+            self.start(&other);
+            self.ins("unreachable");
+        }
+        let mut live = false;
+        for (k, l) in ls.iter().enumerate() {
+            self.start(l);
+            f(self, k);
+            live |= !self.f.dead;
+            self.br(&end);
+        }
+        if live {
+            self.start(&end);
+        }
+    }
+    fn payload(&self, s: usize, k: usize) -> Vec<(String, Ty, usize)> {
+        self.p.structs[s].variants.as_ref().unwrap()[k].fields.clone()
+    }
+
     fn field(&mut self, s: usize, p: &str, k: usize) -> String {
         self.def(format!("getelementptr inbounds %S{s}, ptr {p}, i32 0, i32 {k}"))
     }
@@ -481,10 +681,22 @@ impl<'a> Gen<'a> {
                         self.ins("call void @wr_free_buf(ptr %p)");
                     }
                     Ty::Struct(s) => {
-                        for (k, (_, ft)) in self.p.structs[*s].fields.iter().enumerate() {
-                            if !self.p.is_copy(ft) {
-                                let q = self.field(*s, "%p", k);
-                                self.drop_value(&q, ft);
+                        if let Some(d) = self.p.structs[*s].drop {
+                            self.ins(format!("call void @\"{}\"(ptr %p)", fn_name(&self.p.sigs[d].name)));
+                        }
+                        if self.p.structs[*s].variants.is_some() {
+                            self.switch(*s, "%p", &mut |g, k| {
+                                for (_, ft, slot) in g.payload(*s, k) {
+                                    let q = g.field(*s, "%p", slot);
+                                    g.drop_value(&q, &ft);
+                                }
+                            });
+                        } else {
+                            for (k, (_, ft)) in self.p.structs[*s].fields.iter().enumerate() {
+                                if !self.p.is_copy(ft) {
+                                    let q = self.field(*s, "%p", k);
+                                    self.drop_value(&q, ft);
+                                }
                             }
                         }
                     }
@@ -516,6 +728,19 @@ impl<'a> Gen<'a> {
                                 self.ins(format!("call void @wr_list_clone(ptr {out}, ptr %p, i64 {sz})"));
                             }
                         }
+                        self.load(t, &out)
+                    }
+                    Ty::Struct(s) if self.p.structs[*s].variants.is_some() => {
+                        let out = self.alloca(&lty(t));
+                        let v = self.load(t, "%p");
+                        self.store(t, &v, &out);
+                        self.switch(*s, "%p", &mut |g, k| {
+                            for (_, ft, slot) in g.payload(*s, k).into_iter().filter(|f| !g.p.is_copy(&f.1)) {
+                                let (from, to) = (g.field(*s, "%p", slot), g.field(*s, &out, slot));
+                                let v = g.clone_value(&from, &ft);
+                                g.store(&ft, &v, &to);
+                            }
+                        });
                         self.load(t, &out)
                     }
                     Ty::Struct(s) => {
@@ -559,6 +784,28 @@ impl<'a> Gen<'a> {
                         }
                         self.lit("%b", b")");
                     }
+                    Ty::Struct(s) if matches!(self.p.structs[*s].origin.as_str(), "<std>.Dict" | "<std>.Set") => self.fmt_table(*s),
+                    Ty::Struct(s) if self.p.structs[*s].origin == "<std>.Error" => {
+                        let q = self.field(*s, "%p", 0);
+                        self.fmt_ptr("%b", &q, &Ty::Str);
+                    }
+                    Ty::Struct(s) if self.p.structs[*s].variants.is_some() => {
+                        let sd = &self.p.structs[*s];
+                        let short = sd.origin.starts_with('<');
+                        self.switch(*s, "%p", &mut |g, k| {
+                            g.lit("%b", sd.variants.as_ref().unwrap()[k].name.as_bytes());
+                            let fs = g.payload(*s, k);
+                            for (i, (n, ft, slot)) in fs.iter().enumerate() {
+                                let open = if i == 0 { "(" } else { ", " };
+                                g.lit("%b", if short { open.to_string() } else { format!("{open}{n}=") }.as_bytes());
+                                let q = g.field(*s, "%p", *slot);
+                                g.fmt_nested(&q, ft);
+                            }
+                            if !fs.is_empty() {
+                                g.lit("%b", b")");
+                            }
+                        });
+                    }
                     Ty::Struct(s) => {
                         let sd = &self.p.structs[*s];
                         for (k, (fname, ft)) in sd.fields.iter().enumerate() {
@@ -574,10 +821,155 @@ impl<'a> Gen<'a> {
                 self.ins("ret void");
                 self.finish(&format!("define internal void {name}(ptr %b, ptr %p) #0"));
             }
+            Helper::Eq => {
+                match t {
+                    Ty::List(e) => {
+                        let (n, m) = (self.len("%p"), self.len("%q"));
+                        let c = self.def(format!("icmp eq i64 {n}, {m}"));
+                        self.or_false(&c);
+                        let d = self.data("%q");
+                        self.each("%p", e, &mut |g, p, i| {
+                            let q = g.def(format!("getelementptr inbounds {}, ptr {d}, i64 {i}", lty(e)));
+                            let c = g.eq(p, &q, e);
+                            g.or_false(&c);
+                        });
+                    }
+                    Ty::Struct(s) if self.p.structs[*s].variants.is_some() => {
+                        let (a, b) = (self.field(*s, "%p", 0), self.field(*s, "%q", 0));
+                        let c = self.eq(&a, &b, &Ty::Int);
+                        self.or_false(&c);
+                        self.switch(*s, "%p", &mut |g, k| {
+                            for (_, ft, slot) in g.payload(*s, k) {
+                                let (a, b) = (g.field(*s, "%p", slot), g.field(*s, "%q", slot));
+                                let c = g.eq(&a, &b, &ft);
+                                g.or_false(&c);
+                            }
+                        });
+                    }
+                    Ty::Struct(s) => {
+                        for (k, (_, ft)) in self.p.structs[*s].fields.iter().enumerate() {
+                            let (a, b) = (self.field(*s, "%p", k), self.field(*s, "%q", k));
+                            let c = self.eq(&a, &b, ft);
+                            self.or_false(&c);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                self.ins("ret i1 true");
+                self.finish(&format!("define internal i1 {name}(ptr %p, ptr %q) #0"));
+            }
+            Helper::Hash => {
+                let acc = self.alloca("i64");
+                let mix = |g: &mut Self, p: &str, t: &Ty| {
+                    let h = g.hash(p, t);
+                    let a = g.def(format!("load i64, ptr {acc}"));
+                    let v = g.def(format!("call i64 @wr_hash_mix(i64 {a}, i64 {h})"));
+                    g.ins(format!("store i64 {v}, ptr {acc}"));
+                };
+                self.ins(format!("store i64 0, ptr {acc}"));
+                match t {
+                    Ty::List(e) => {
+                        let n = self.len_ptr("%p");
+                        mix(self, &n, &Ty::Int);
+                        self.each("%p", e, &mut |g, p, _| mix(g, p, e));
+                    }
+                    Ty::Struct(s) if self.p.structs[*s].variants.is_some() => {
+                        let q = self.field(*s, "%p", 0);
+                        mix(self, &q, &Ty::Int);
+                        self.switch(*s, "%p", &mut |g, k| {
+                            for (_, ft, slot) in g.payload(*s, k) {
+                                let q = g.field(*s, "%p", slot);
+                                mix(g, &q, &ft);
+                            }
+                        });
+                    }
+                    Ty::Struct(s) => {
+                        for (k, (_, ft)) in self.p.structs[*s].fields.iter().enumerate() {
+                            let q = self.field(*s, "%p", k);
+                            mix(self, &q, ft);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let h = self.def(format!("load i64, ptr {acc}"));
+                self.ins(format!("ret i64 {h}"));
+                self.finish(&format!("define internal i64 {name}(ptr %p) #0"));
+            }
+        }
+    }
+
+    /// In a comparison helper: return false unless `c` holds.
+    fn or_false(&mut self, c: &str) {
+        let (y, n) = (self.label("same"), self.label("differ"));
+        self.cond_br(c, &y, &n);
+        self.start(&n);
+        self.ins("ret i1 false");
+        self.start(&y);
+    }
+    fn eq(&mut self, p: &str, q: &str, t: &Ty) -> String {
+        match t {
+            Ty::Float4 => {
+                let (a, b) = (self.load(t, p), self.load(t, q));
+                let c = self.def(format!("fcmp oeq <4 x double> {a}, {b}"));
+                let m = self.def(format!("bitcast <4 x i1> {c} to i4"));
+                self.def(format!("icmp eq i4 {m}, -1"))
+            }
+            _ if t.is_scalar() => {
+                let (a, b) = (self.load(t, p), self.load(t, q));
+                let cmp = if *t == Ty::Float { "fcmp oeq" } else { "icmp eq" };
+                self.def(format!("{cmp} {} {a}, {b}", lty(t)))
+            }
+            Ty::Str => {
+                let c = self.def(format!("call zeroext i8 @wr_str_eq(ptr {p}, ptr {q})"));
+                self.is_true(&c)
+            }
+            _ => {
+                let h = self.need(Helper::Eq, t);
+                self.def(format!("call i1 {h}(ptr {p}, ptr {q})"))
+            }
+        }
+    }
+    fn hash(&mut self, p: &str, t: &Ty) -> String {
+        match t {
+            Ty::Str => self.def(format!("call i64 @wr_hash_str(ptr {p})")),
+            _ if t.is_scalar() => {
+                let v = self.load(t, p);
+                let v = if *t == Ty::Int { v } else { self.def(format!("zext i8 {v} to i64")) };
+                self.def(format!("call i64 @wr_hash_int(i64 {v})"))
+            }
+            _ => {
+                let h = self.need(Helper::Hash, t);
+                self.def(format!("call i64 {h}(ptr {p})"))
+            }
         }
     }
 
     // ---- formatting ----
+
+    /// `{k: v, ...}` for dictionaries and `{x, ...}` for sets.
+    fn fmt_table(&mut self, s: usize) {
+        let (mut s, mut p, set) = (s, "%p".to_string(), self.p.structs[s].origin.ends_with("Set"));
+        if set {
+            p = self.field(s, &p, 0);
+            let Ty::Struct(d) = self.p.structs[s].fields[0].1 else { unreachable!() };
+            s = d;
+        }
+        let fs = &self.p.structs[s].fields;
+        let (Ty::List(kt), Ty::List(vt)) = (&fs[0].1, &fs[1].1) else { unreachable!() };
+        self.lit("%b", b"{");
+        let (ks, vs) = (self.field(s, &p, 0), self.field(s, &p, 1));
+        let vd = self.data(&vs);
+        self.each(&ks, kt, &mut |g, k, i| {
+            g.comma(i);
+            g.fmt_nested(k, kt);
+            if !set {
+                g.lit("%b", b": ");
+                let v = g.def(format!("getelementptr inbounds {}, ptr {vd}, i64 {i}", lty(vt)));
+                g.fmt_nested(&v, vt);
+            }
+        });
+        self.lit("%b", b"}");
+    }
 
     fn lit(&mut self, buf: &str, s: &[u8]) {
         let c = self.cstr(s);
@@ -626,22 +1018,36 @@ impl<'a> Gen<'a> {
     fn format(&mut self, ps: &[FmtPart]) -> String {
         let b = self.alloca("%List");
         self.ins(format!("store %List zeroinitializer, ptr {b}"));
+        // If a part can return early, the text built so far must be freed.
+        let flag = (self.tries && ps.iter().any(|p| matches!(p, FmtPart::Val(e, ..) if has_try(e)))).then(|| {
+            let f = self.alloca("i1");
+            self.ins(format!("store i1 true, ptr {f}"));
+            self.f.scopes.last_mut().unwrap().drops.push((b.clone(), Some(f.clone()), Ty::Str));
+            f
+        });
+        self.parts(&b, ps);
+        if let Some(f) = flag {
+            self.ins(format!("store i1 false, ptr {f}"));
+        }
+        b
+    }
+    /// Append each part to the string at `b`.
+    fn parts(&mut self, b: &str, ps: &[FmtPart]) {
         for p in ps {
             match p {
-                FmtPart::Lit(s) => self.lit(&b, s.as_bytes()),
+                FmtPart::Lit(s) => self.lit(b, s.as_bytes()),
                 FmtPart::Val(e, t, prec) => {
                     self.push();
                     let v = self.expr(e);
                     if t.is_scalar() {
-                        self.fmt_scalar(&b, &v, t, *prec);
+                        self.fmt_scalar(b, &v, t, *prec);
                     } else {
-                        self.fmt_ptr(&b, &v, t);
+                        self.fmt_ptr(b, &v, t);
                     }
                     self.pop();
                 }
             }
         }
-        b
     }
 
     // ---- statements ----
@@ -678,8 +1084,12 @@ impl<'a> Gen<'a> {
             StmtKind::Assign(p, e) => {
                 self.push();
                 let t = p.ty().clone();
-                let v = self.expr(e);
+                let mut v = self.expr(e);
+                let held = (self.tries && !self.p.is_copy(&t) && place_has_try(p)).then(|| self.spill(&v, &t));
                 let ptr = self.place(p);
+                if let Some(h) = held {
+                    v = self.unspill(h, &t);
+                }
                 let flag = match p.local() {
                     Some(l) if p.proj.is_empty() => self.f.vars[&l].1.clone(),
                     _ => None,
@@ -711,6 +1121,7 @@ impl<'a> Gen<'a> {
                 }
                 self.pop();
             }
+            StmtKind::Match(m) => self.match_stmt(m),
             StmtKind::Print(ps) => {
                 let b = self.format(ps);
                 self.ins(format!("call void @wr_print(ptr {b})"));
@@ -753,13 +1164,7 @@ impl<'a> Gen<'a> {
             StmtKind::ForRange { var, start, end, step, body } => {
                 let (a, b) = (self.expr(start), self.expr(end));
                 if *step == 1 {
-                    self.count(&a, &b, &mut |g, i| {
-                        g.push();
-                        g.declare(*var, i);
-                        g.stmts(body);
-                        g.pop();
-                    });
-                    return;
+                    return self.range_loop(*var, &a, &b, body);
                 }
                 let iv = self.alloca("i64");
                 self.ins(format!("store i64 {a}, ptr {iv}"));
@@ -825,6 +1230,103 @@ impl<'a> Gen<'a> {
         }
     }
 
+    fn match_stmt(&mut self, m: &Match) {
+        self.push();
+        let owned = matches!(m.on, MatchOn::Own(_));
+        let t = Ty::Struct(m.ty);
+        let p = match &m.on {
+            MatchOn::Ref(p) | MatchOn::Mut(p) => self.place(p),
+            MatchOn::Own(e) => {
+                self.push();
+                let v = self.expr(e);
+                self.pop();
+                let p = self.alloca(&lty(&t));
+                self.store(&t, &v, &p);
+                p
+            }
+        };
+        let q = self.field(m.ty, &p, 0);
+        let tag = self.load(&Ty::Int, &q);
+        let cases: Vec<_> = m.arms.iter().map(|a| a.variant).collect();
+        self.switch_to(&tag, &cases, &mut |g, i| {
+            let a = &m.arms[i];
+            g.push();
+            let fields = a.variant.map_or(vec![], |k| g.payload(m.ty, k));
+            if a.variant.is_none() && owned && !g.p.is_copy(&t) {
+                g.f.scopes.last_mut().unwrap().drops.push((p.clone(), None, t.clone()));
+            }
+            for (k, (_, ft, slot)) in fields.iter().enumerate() {
+                let bind = a.binds.iter().find(|b| b.1 == k).map(|b| b.0);
+                let q = g.field(m.ty, &p, *slot);
+                match bind {
+                    Some(l) if g.locals[l].storage == Storage::Ref => {
+                        g.f.vars.insert(l, (q, None));
+                    }
+                    Some(l) => {
+                        let v = g.load(ft, &q);
+                        g.declare(l, &v);
+                    }
+                    None if owned && !g.p.is_copy(ft) => g.f.scopes.last_mut().unwrap().drops.push((q, None, ft.clone())),
+                    None => {}
+                }
+            }
+            g.stmts(&a.body);
+            g.pop();
+        });
+        self.pop();
+    }
+
+    /// Payload of the success variant of `x`; otherwise return the failure or panic.
+    fn try_value(&mut self, x: &Expr, fail: &OnFail, e: &Expr) -> String {
+        let v = self.expr(x);
+        let Ty::Struct(s) = x.ty else { unreachable!() };
+        let p = self.alloca(&lty(&x.ty));
+        self.store(&x.ty, &v, &p);
+        let q = self.field(s, &p, 0);
+        let tag = self.load(&Ty::Int, &q);
+        let c = self.def(format!("icmp eq i64 {tag}, 0"));
+        let (good, bad) = (self.label("some"), self.label("fail"));
+        self.cond_br(&c, &good, &bad);
+        self.start(&bad);
+        let err = self.payload(s, 1).pop();
+        match fail {
+            OnFail::Return(to) => {
+                let mut r = self.def(format!("insertvalue %S{to} zeroinitializer, i64 1, 0"));
+                if let Some((_, t, slot)) = err {
+                    let q = self.field(s, &p, slot);
+                    let x = self.load(&t, &q);
+                    let at = self.payload(*to, 1)[0].2;
+                    r = self.def(format!("insertvalue %S{to} {r}, {} {x}, {at}", lty(&t)));
+                }
+                self.drop_from(0);
+                self.ins(format!("ret %S{to} {r}"));
+            }
+            OnFail::Panic(msg) => {
+                let b = self.alloca("%List");
+                self.ins(format!("store %List zeroinitializer, ptr {b}"));
+                self.lit(&b, msg.as_bytes());
+                if let Some((_, t, slot)) = err {
+                    self.lit(&b, b": ");
+                    let q = self.field(s, &p, slot);
+                    if t.is_scalar() {
+                        let x = self.load(&t, &q);
+                        self.fmt_scalar(&b, &x, &t, None);
+                    } else {
+                        self.fmt_ptr(&b, &q, &t);
+                    }
+                }
+                let l = self.loc(e.span);
+                self.ins(format!("call void @wr_panic_str(ptr {b}, ptr {l})"));
+                self.ins("unreachable");
+            }
+        }
+        self.f.dead = true;
+        self.start(&good);
+        let (_, t, slot) = self.payload(s, 0).remove(0);
+        let q = self.field(s, &p, slot);
+        self.load(&t, &q)
+    }
+
     /// Outline the body into a function that processes one chunk of the range.
     fn parallel(&mut self, p: &Parallel, span: Span) {
         let (a, b) = (self.expr(&p.start), self.expr(&p.end));
@@ -879,12 +1381,7 @@ impl<'a> Gen<'a> {
             self.ins(format!("store {} zeroinitializer, ptr {q}", lty(&t)));
             self.f.vars.insert(*l, (q, None));
         }
-        self.count("%lo", "%hi", &mut |g, i| {
-            g.push();
-            g.declare(p.var, i);
-            g.stmts(&p.body);
-            g.pop();
-        });
+        self.range_loop(p.var, "%lo", "%hi", &p.body);
         for (k, l) in p.reductions.iter().enumerate() {
             let t = self.locals[*l].ty.clone();
             let e = self.def(format!("getelementptr inbounds ptr, ptr %env, i64 {}", p.captures.len() + k));
@@ -908,7 +1405,8 @@ impl<'a> Gen<'a> {
             Root::Local(l) => self.f.vars[l].0.clone(),
             Root::Temp(e) => {
                 let v = self.expr(e);
-                self.temp(&v, &e.ty)
+                // Views are already pointers and own nothing.
+                if matches!(e.kind, Kind::View(..)) { v } else { self.temp(&v, &e.ty) }
             }
         };
         let mut t = p.root_ty.clone();
@@ -920,8 +1418,10 @@ impl<'a> Gen<'a> {
                 }
                 Proj::Index(i) => {
                     let iv = self.expr(i);
-                    let n = self.len(&ptr);
-                    self.bounds(&iv, &n, p.span);
+                    if !self.in_bounds.contains(&(i as *const Expr)) {
+                        let n = self.len(&ptr);
+                        self.bounds(&iv, &n, p.span);
+                    }
                     let d = self.data(&ptr);
                     self.def(format!("getelementptr inbounds {}, ptr {d}, i64 {iv}", lty(next)))
                 }
@@ -952,11 +1452,15 @@ impl<'a> Gen<'a> {
         self.def(format!("shufflevector <4 x double> {a}, <4 x double> undef, <4 x i32> zeroinitializer"))
     }
 
-    fn checked(&mut self, op: &str, l: &str, r: &str, span: Span) -> String {
+    /// Result of `add`, `sub` or `mul`, and whether it is exact.
+    fn overflowing(&mut self, op: &str, l: &str, r: &str) -> (String, String) {
         let x = self.def(format!("call {{ i64, i1 }} @llvm.s{op}.with.overflow.i64(i64 {l}, i64 {r})"));
         let v = self.def(format!("extractvalue {{ i64, i1 }} {x}, 0"));
         let o = self.def(format!("extractvalue {{ i64, i1 }} {x}, 1"));
-        let ok = self.def(format!("xor i1 {o}, true"));
+        (v, self.def(format!("xor i1 {o}, true")))
+    }
+    fn checked(&mut self, op: &str, l: &str, r: &str, span: Span) -> String {
+        let (v, ok) = self.overflowing(op, l, r);
         self.guard_msg(&ok, "integer overflow", span);
         v
     }
@@ -1042,13 +1546,34 @@ impl<'a> Gen<'a> {
     }
 
     fn args(&mut self, args: &[Expr], recv_last: bool) -> Vec<String> {
-        if recv_last {
-            let mut v: Vec<_> = args[1..].iter().map(|a| self.expr(a)).collect();
-            v.insert(0, self.expr(&args[0]));
-            v
-        } else {
-            args.iter().map(|a| self.expr(a)).collect()
+        if !recv_last {
+            return self.operands(&args.iter().collect::<Vec<_>>());
         }
+        let mut v = self.operands(&args[1..].iter().chain(&args[..1]).collect::<Vec<_>>());
+        let recv = v.pop().unwrap();
+        v.insert(0, recv);
+        v
+    }
+    /// Evaluate in order. If a later operand can return early (`?`), the owned values already computed
+    /// are kept where that return drops them.
+    fn operands(&mut self, es: &[&Expr]) -> Vec<String> {
+        if !self.tries {
+            return es.iter().map(|e| self.expr(e)).collect();
+        }
+        let mut out = vec![];
+        let mut held = vec![];
+        for (k, e) in es.iter().enumerate() {
+            let v = self.expr(e);
+            let pointer = matches!(e.kind, Kind::Borrow(_) | Kind::BorrowMut(_) | Kind::BorrowTemp(_) | Kind::View(..));
+            if !pointer && !self.p.is_copy(&e.ty) && es[k + 1..].iter().any(|e| has_try(e)) {
+                held.push((k, self.spill(&v, &e.ty)));
+            }
+            out.push(v);
+        }
+        for (k, h) in held {
+            out[k] = self.unspill(h, &es[k].ty);
+        }
+        out
     }
 
     /// Evaluate to an operand; `Borrow*` yields a pointer, everything else a value.
@@ -1081,6 +1606,10 @@ impl<'a> Gen<'a> {
             }
             Kind::Bin(op, l, r) => {
                 let (a, b) = (self.expr(l), self.expr(r));
+                if self.no_overflow.contains(&(e as *const Expr)) {
+                    let o = match op { BinOp::Add | BinOp::WAdd => "add", BinOp::Sub | BinOp::WSub => "sub", _ => "mul" };
+                    return self.def(format!("{o} nsw i64 {a}, {b}"));
+                }
                 self.arith(*op, &l.ty, &a, &b, Some(r), e.span)
             }
             Kind::Neg(x) => {
@@ -1129,7 +1658,7 @@ impl<'a> Gen<'a> {
                     return "zeroinitializer".into();
                 }
                 let Ty::List(et) = &e.ty else { unreachable!() };
-                let vals: Vec<_> = items.iter().map(|i| self.expr(i)).collect();
+                let vals = self.operands(&items.iter().collect::<Vec<_>>());
                 let n = vals.len().to_string();
                 let sz = self.sizeof(et);
                 let d = self.def(format!("call ptr @wr_alloc(i64 {n}, i64 {sz}, i32 0)"));
@@ -1145,8 +1674,7 @@ impl<'a> Gen<'a> {
                     Kind::Float(f) => f.to_bits() == 0,
                     _ => false,
                 };
-                let v = self.expr(x);
-                let n = self.expr(n);
+                let [v, n]: [String; 2] = self.operands(&[&**x, &**n]).try_into().unwrap();
                 let n = self.def(format!("call i64 @llvm.smax.i64(i64 {n}, i64 0)"));
                 let sz = self.sizeof(&x.ty);
                 let d = self.def(format!("call ptr @wr_alloc(i64 {n}, i64 {sz}, i32 {})", zero as u8));
@@ -1161,8 +1689,37 @@ impl<'a> Gen<'a> {
                 }
                 self.header(&d, &n, &n)
             }
+            Kind::Variant(s, k, fs) => {
+                let vals = self.operands(&fs.iter().collect::<Vec<_>>());
+                let mut v = self.def(format!("insertvalue %S{s} zeroinitializer, i64 {k}, 0"));
+                for (x, (_, t, slot)) in vals.iter().zip(self.payload(*s, *k)) {
+                    v = self.def(format!("insertvalue %S{s} {v}, {} {x}, {slot}", lty(&t)));
+                }
+                v
+            }
+            Kind::Try(x, fail) => self.try_value(x, fail, e),
+            Kind::View(base, lo, hi) => {
+                let p = self.expr(base);
+                let n = self.len(&p);
+                let lo = lo.as_ref().map_or("0".into(), |e| self.expr(e));
+                let hi = hi.as_ref().map_or(n.clone(), |e| self.expr(e));
+                let a = self.def(format!("icmp ule i64 {lo}, {hi}"));
+                let b = self.def(format!("icmp ule i64 {hi}, {n}"));
+                let ok = self.def(format!("and i1 {a}, {b}"));
+                let l = self.loc(e.span);
+                self.guard(&ok, format!("@wr_panic_slice(i64 {lo}, i64 {hi}, i64 {n}, ptr {l})"));
+                let et = if let Ty::List(t) = &e.ty { lty(t) } else { "i8".into() };
+                let d = self.data(&p);
+                let d = self.def(format!("getelementptr inbounds {et}, ptr {d}, i64 {lo}"));
+                let len = self.def(format!("sub i64 {hi}, {lo}"));
+                // Capacity 0: the view does not own its buffer.
+                let h = self.header(&d, &len, "0");
+                let out = self.alloca("%List");
+                self.store(&e.ty, &h, &out);
+                out
+            }
             Kind::Struct(s, fs) => {
-                let vals: Vec<_> = fs.iter().map(|f| self.expr(f)).collect();
+                let vals = self.operands(&fs.iter().collect::<Vec<_>>());
                 let mut v = "undef".to_string();
                 for (k, x) in vals.iter().enumerate() {
                     v = self.def(format!("insertvalue %S{s} {v}, {} {x}, {k}", lty(&fs[k].ty)));
@@ -1177,7 +1734,7 @@ impl<'a> Gen<'a> {
                     let by_ref = *conv == Conv::Mut || (*conv == Conv::Borrow && !t.is_scalar());
                     ps.push(if by_ref { format!("ptr {v}") } else if sig.is_extern { format!("{} {v}", abi(t)) } else { format!("{} {v}", lty(t)) });
                 }
-                let rt = if sig.is_extern { abi(&sig.ret) } else { lty(&sig.ret) };
+                let rt = if sig.is_extern { abi_ret(&sig.ret) } else { lty(&sig.ret) };
                 let call = format!("call {rt} @{name}({})", ps.join(", "));
                 if sig.ret == Ty::Unit {
                     self.ins(call);
@@ -1185,6 +1742,13 @@ impl<'a> Gen<'a> {
                 } else {
                     self.def(call)
                 }
+            }
+            Kind::Builtin { op: Builtin::StrAppend, args, .. } if appends_in_place(&args[0], &args[1]) => {
+                let (Kind::BorrowMut(p), Kind::BorrowTemp(f)) = (&args[0].kind, &args[1].kind) else { unreachable!() };
+                let Kind::Format(ps) = &f.kind else { unreachable!() };
+                let b = self.place(p);
+                self.parts(&b, ps);
+                String::new()
             }
             Kind::Builtin { op, args, recv_last } => {
                 let v = self.args(args, *recv_last);
@@ -1270,13 +1834,15 @@ impl<'a> Gen<'a> {
                 String::new()
             }
             B::Load4 | B::Store4 => {
-                let n = self.len(&v[0]);
-                self.bounds(&v[1], &n, e.span);
-                let left = self.def(format!("sub i64 {n}, {}", v[1]));
-                let ok = self.def(format!("icmp uge i64 {left}, 4"));
-                let last = self.def(format!("add i64 {}, 3", v[1]));
-                let l = self.loc(e.span);
-                self.guard(&ok, format!("@wr_panic_bounds(i64 {last}, i64 {n}, ptr {l})"));
+                if !self.in_bounds.contains(&(&args[1] as *const Expr)) {
+                    let n = self.len(&v[0]);
+                    self.bounds(&v[1], &n, e.span);
+                    let left = self.def(format!("sub i64 {n}, {}", v[1]));
+                    let ok = self.def(format!("icmp uge i64 {left}, 4"));
+                    let last = self.def(format!("add i64 {}, 3", v[1]));
+                    let l = self.loc(e.span);
+                    self.guard(&ok, format!("@wr_panic_bounds(i64 {last}, i64 {n}, ptr {l})"));
+                }
                 let d = self.data(&v[0]);
                 let q = self.def(format!("getelementptr inbounds double, ptr {d}, i64 {}", v[1]));
                 if op == B::Load4 {
@@ -1287,8 +1853,10 @@ impl<'a> Gen<'a> {
                 }
             }
             B::StrIndex => {
-                let n = self.len(&v[0]);
-                self.bounds(&v[1], &n, e.span);
+                if !self.in_bounds.contains(&(&args[1] as *const Expr)) {
+                    let n = self.len(&v[0]);
+                    self.bounds(&v[1], &n, e.span);
+                }
                 let d = self.data(&v[0]);
                 let q = self.def(format!("getelementptr inbounds i8, ptr {d}, i64 {}", v[1]));
                 self.load(&Ty::Byte, &q)
@@ -1310,6 +1878,31 @@ impl<'a> Gen<'a> {
                 let (d, n) = (self.data(&v[1]), self.len(&v[1]));
                 self.ins(format!("call void @wr_str_append(ptr {}, ptr {d}, i64 {n})", v[0]));
                 String::new()
+            }
+            B::Eq => {
+                let c = self.eq(&v[0], &v[1], &args[0].ty);
+                self.bool(&c)
+            }
+            B::Hash => {
+                let t = &args[0].ty;
+                let p = if t.is_scalar() { self.temp(&v[0], t) } else { v[0].clone() };
+                self.hash(&p, t)
+            }
+            B::Found => {
+                let ok = self.def(format!("icmp sge i64 {}, 0", v[0]));
+                self.guard_msg(&ok, "key not found", e.span);
+                v[0].clone()
+            }
+            B::Panic => {
+                let l = self.loc(e.span);
+                self.ins(format!("call void @wr_panic_str(ptr {}, ptr {l})", v[0]));
+                self.ins("unreachable");
+                self.f.dead = true;
+                String::new()
+            }
+            B::StrCmp(op @ (BinOp::Eq | BinOp::Ne)) => {
+                let c = self.def(format!("call zeroext i8 @wr_str_eq(ptr {}, ptr {})", v[0], v[1]));
+                if op == BinOp::Eq { c } else { self.def(format!("xor i8 {c}, 1")) }
             }
             B::StrCmp(op) => {
                 let c = self.def(format!("call i32 @wr_str_cmp(ptr {}, ptr {})", v[0], v[1]));
@@ -1374,4 +1967,24 @@ impl<'a> Gen<'a> {
 
 fn fn_name(n: &str) -> String {
     format!("wr.fn.{n}")
+}
+
+fn has_try(e: &Expr) -> bool {
+    let mut r = false;
+    walk_expr(e, &mut |e| r |= matches!(e.kind, Kind::Try(_, OnFail::Return(_))), &mut |_, _| {});
+    r
+}
+fn place_has_try(p: &Place) -> bool {
+    p.proj.iter().any(|(pr, _)| matches!(pr, Proj::Index(i) if has_try(i)))
+}
+
+/// `s += f"..."` can format straight into `s` if building the text neither looks at `s` nor can be
+/// abandoned half way, and if finding `s` has no effects of its own.
+fn appends_in_place(dst: &Expr, text: &Expr) -> bool {
+    let (Kind::BorrowMut(p), Kind::BorrowTemp(f)) = (&dst.kind, &text.kind) else { return false };
+    let Some(l) = p.local() else { return false };
+    let simple = matches!(f.kind, Kind::Format(_)) && p.proj.iter().all(|(pr, _)| matches!(pr, Proj::Field(_)));
+    let mut mentioned = false;
+    walk_expr(text, &mut |_| {}, &mut |q, _| mentioned |= q.local() == Some(l));
+    simple && !mentioned && !has_try(text)
 }

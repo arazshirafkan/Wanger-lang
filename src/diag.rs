@@ -2,7 +2,7 @@
 use std::io::IsTerminal;
 
 /// Byte range into the global source map (all files share one offset space).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Span {
     pub lo: u32,
     pub hi: u32,
@@ -63,11 +63,15 @@ pub struct Diag {
     pub label: String,
     pub notes: Vec<(Span, String)>,
     pub help: Option<String>,
+    /// Why the rule exists, in terms of what would go wrong.
+    pub why: Option<String>,
+    /// Key for `wanger explain`.
+    pub code: Option<&'static str>,
 }
 
 impl Diag {
     pub fn error(span: Span, msg: impl Into<String>) -> Diag {
-        Diag { level: Level::Error, msg: msg.into(), span, label: String::new(), notes: vec![], help: None }
+        Diag { level: Level::Error, msg: msg.into(), span, label: String::new(), notes: vec![], help: None, why: None, code: None }
     }
     pub fn warning(span: Span, msg: impl Into<String>) -> Diag {
         Diag { level: Level::Warning, ..Diag::error(span, msg) }
@@ -78,6 +82,14 @@ impl Diag {
     }
     pub fn note(mut self, span: Span, s: impl Into<String>) -> Diag {
         self.notes.push((span, s.into()));
+        self
+    }
+    pub fn why(mut self, s: impl Into<String>) -> Diag {
+        self.why = Some(s.into());
+        self
+    }
+    pub fn code(mut self, c: &'static str) -> Diag {
+        self.code = Some(c);
         self
     }
     pub fn help(mut self, s: impl Into<String>) -> Diag {
@@ -92,7 +104,8 @@ impl Diag {
             Level::Error => ("error", "1;31"),
             Level::Warning => ("warning", "1;33"),
         };
-        let mut out = format!("{}: {}\n", c(color, name), c("1", &self.msg));
+        let name = self.code.map_or(name.to_string(), |k| format!("{name}[{k}]"));
+        let mut out = format!("{}: {}\n", c(color, &name), c("1", &self.msg));
         let mut snippet = |span: Span, label: &str, mark: char, color: &str| {
             let (path, line, col, text) = sm.locate(span.lo);
             let w = line.to_string().len();
@@ -115,6 +128,9 @@ impl Diag {
         snippet(self.span, &self.label, '^', color);
         for (s, l) in &self.notes {
             snippet(*s, l, '-', "1;34");
+        }
+        if let Some(w) = &self.why {
+            out += &format!("  {} {w}\n", c("1;36", "= why:"));
         }
         if let Some(h) = &self.help {
             out += &format!("  {} {h}\n", c("1;36", "= help:"));

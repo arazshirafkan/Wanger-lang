@@ -1,0 +1,17 @@
+#! cannot move `s`: it is borrowed, not owned
+#! use `match own ...` to take the value apart
+#! cannot append to `s`: it is a read-only view of the matched value
+#! use `match mut` to modify the value in place
+enum M:
+    Text(s: str)
+    Empty
+
+def main():
+    m = M.Text("a")
+    match m:
+        case Text(s):
+            t = s
+            s += "b"
+            print(t)
+        case Empty:
+            pass

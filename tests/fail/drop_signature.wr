@@ -1,0 +1,10 @@
+#! `drop` must be declared `def drop(mut self):`
+struct A:
+    x: int
+
+    def drop(own self):
+        pass
+
+def main():
+    a = A(1)
+    print(a.x)

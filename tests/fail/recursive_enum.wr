@@ -1,0 +1,9 @@
+#! enum `Tree` contains itself by value
+#! store children in a `List[Tree]`
+enum Tree:
+    Leaf
+    Node(left: Tree, right: Tree)
+
+def main():
+    t = Tree.Leaf
+    print(t)

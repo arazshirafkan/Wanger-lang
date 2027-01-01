@@ -109,7 +109,12 @@ impl<'a> Parser<'a> {
             m.consts.push((n, s, e));
             self.newline()
         } else if self.eat("struct") {
-            let st = self.strukt()?;
+            let st = self.strukt(false)?;
+            m.structs.push(st);
+            Ok(())
+        } else if matches!(self.peek(), Tok::Ident(n) if n == "enum") {
+            self.pos += 1;
+            let st = self.strukt(true)?;
             m.structs.push(st);
             Ok(())
         } else if self.is("def") {
@@ -126,28 +131,70 @@ impl<'a> Parser<'a> {
                 .help("the compiler cannot check that the signature matches the C function; `unsafe` marks that promise"))
         } else {
             Err(Diag::error(self.span(), format!("expected a top-level declaration, found {}", describe(self.peek())))
-                .help("top level allows `def`, `struct`, `const`, `import`, `unsafe extern def`; put statements in `def main():`"))
+                .help("top level allows `def`, `struct`, `enum`, `const`, `import`, `unsafe extern def`; put statements in `def main():`"))
         }
     }
 
-    fn strukt(&mut self) -> R<Struct> {
-        let (name, span) = self.ident("a struct name")?;
+    /// `[T, U]` after a declared name.
+    fn tparams(&mut self) -> R<Vec<String>> {
+        let mut v: Vec<String> = vec![];
+        if self.eat("[") {
+            let open = self.prev_span();
+            while !self.is("]") {
+                let (n, s) = self.ident("a type parameter")?;
+                if v.contains(&n) {
+                    return Err(Diag::error(s, format!("type parameter `{n}` is declared twice")));
+                }
+                v.push(n);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.close("]", open)?;
+        }
+        Ok(v)
+    }
+
+    fn field(&mut self) -> R<Field> {
+        let (name, span) = self.ident("a field or method")?;
+        self.expect(":")?;
+        let ty = self.ty()?;
+        let default = if self.eat("=") { Some(self.expr()?) } else { None };
+        Ok(Field { name, span, ty, default })
+    }
+
+    fn strukt(&mut self, is_enum: bool) -> R<Struct> {
+        let (name, span) = self.ident(if is_enum { "an enum name" } else { "a struct name" })?;
+        let tparams = self.tparams()?;
         self.expect(":")?;
         self.newline()?;
         if !matches!(self.peek(), Tok::Indent) {
             return Err(self.unexpected("an indented block"));
         }
         self.pos += 1;
-        let mut s = Struct { name, span, fields: vec![], methods: vec![] };
+        let mut s = Struct { name, span, tparams, fields: vec![], variants: is_enum.then(Vec::new), methods: vec![] };
         while !matches!(self.peek(), Tok::Dedent | Tok::Eof) {
             if self.is("def") {
                 let f = self.func(false)?;
                 s.methods.push(f);
+            } else if let Some(vs) = &mut s.variants {
+                let (n, sp) = self.ident("a variant or method")?;
+                let mut fields = vec![];
+                if self.eat("(") {
+                    let open = self.prev_span();
+                    while !self.is(")") {
+                        fields.push(self.field()?);
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                    self.close(")", open)?;
+                }
+                vs.push((n, sp, fields));
+                self.newline()?;
             } else {
-                let (n, sp) = self.ident("a field or method")?;
-                self.expect(":")?;
-                let t = self.ty()?;
-                s.fields.push((n, sp, t));
+                let f = self.field()?;
+                s.fields.push(f);
                 self.newline()?;
             }
         }
@@ -158,6 +205,7 @@ impl<'a> Parser<'a> {
     fn func(&mut self, is_extern: bool) -> R<Func> {
         self.expect("def")?;
         let (name, span) = self.ident("a function name")?;
+        let tparams = self.tparams()?;
         self.expect("(")?;
         let mut params = vec![];
         while !self.is(")") {
@@ -190,7 +238,7 @@ impl<'a> Parser<'a> {
         } else {
             Some(self.block()?)
         };
-        Ok(Func { name, span, params, ret, body })
+        Ok(Func { name, span, tparams, params, ret, body })
     }
 
     fn ty(&mut self) -> R<TypeExpr> {
@@ -210,7 +258,20 @@ impl<'a> Parser<'a> {
             n = format!("{n}.{n2}");
             s = s.to(s2);
         }
-        Ok(TypeExpr::Name(n, s))
+        let mut args = vec![];
+        if self.eat("[") {
+            let open = self.prev_span();
+            self.enter()?;
+            loop {
+                args.push(self.ty()?);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.depth -= 1;
+            s = s.to(self.close("]", open)?);
+        }
+        Ok(TypeExpr::Name(n, s, args))
     }
 
     fn block(&mut self) -> R<Vec<Stmt>> {
@@ -266,10 +327,68 @@ impl<'a> Parser<'a> {
             StmtKind::For { var, is_mut, parallel, iter, body: self.block()? }
         } else if matches!(self.peek(), Tok::Indent) {
             return Err(Diag::error(self.span(), "unexpected indentation"));
+        } else if let Some(r) = self.match_stmt() {
+            r?
         } else {
             return self.simple_stmt();
         };
         Ok(Stmt { kind, span: start })
+    }
+
+    /// `match` and `case` are ordinary names elsewhere, so look ahead for `match <expr>:` at a line end.
+    fn match_stmt(&mut self) -> Option<R<StmtKind>> {
+        let word = |t: &Tok, w: &str| matches!(t, Tok::Ident(n) if n == w);
+        if !word(self.peek(), "match") {
+            return None;
+        }
+        let save = (self.pos, self.depth);
+        self.pos += 1;
+        let conv = if self.eat("mut") {
+            Some(Conv::Mut)
+        } else if self.eat("own") {
+            Some(Conv::Own)
+        } else {
+            None
+        };
+        let on = self.expr();
+        let header = on.is_ok() && self.is(":") && matches!(self.toks.get(self.pos + 1), Some((Tok::Newline, _)));
+        if !header && conv.is_none() {
+            (self.pos, self.depth) = save;
+            return None;
+        }
+        Some((|| {
+            let on = on?;
+            self.expect(":")?;
+            self.newline()?;
+            if !matches!(self.peek(), Tok::Indent) {
+                return Err(self.unexpected("an indented block of `case`s"));
+            }
+            self.pos += 1;
+            self.enter()?;
+            let mut arms = vec![];
+            while !matches!(self.peek(), Tok::Dedent | Tok::Eof) {
+                if !word(self.peek(), "case") {
+                    return Err(self.unexpected("`case`"));
+                }
+                self.pos += 1;
+                let variant = self.ident("a variant name or `_`")?;
+                let mut binds = vec![];
+                if self.eat("(") {
+                    let open = self.prev_span();
+                    while !self.is(")") {
+                        binds.push(self.ident("a name for this field, or `_`")?);
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                    self.close(")", open)?;
+                }
+                arms.push(Arm { variant, binds, body: self.block()? });
+            }
+            self.pos += 1;
+            self.depth -= 1;
+            Ok(StmtKind::Match { on, conv, arms })
+        })())
     }
 
     fn simple_stmt(&mut self) -> R<Stmt> {
@@ -367,6 +486,12 @@ impl<'a> Parser<'a> {
             return Ok(Expr { span: s.to(e.span), kind: Kind::Not(Box::new(e)) });
         }
         let l = self.binary(0)?;
+        let negated = self.is("not") && matches!(self.toks.get(self.pos + 1), Some((Tok::P("in"), _)));
+        if negated || (self.is("in")) {
+            self.pos += 1 + negated as usize;
+            let r = self.binary(0)?;
+            return Ok(Expr { span: l.span.to(r.span), kind: Kind::In(negated, Box::new(l), Box::new(r)) });
+        }
         let Some(op) = self.cmp_op() else { return Ok(l) };
         self.pos += 1;
         let r = self.binary(0)?;
@@ -423,20 +548,52 @@ impl<'a> Parser<'a> {
         }
         self.postfix()
     }
+    /// After `name[`: the type arguments of a generic call such as `Stack[int](...)`. Functions are not
+    /// values, so `name[...](` cannot mean anything else.
+    fn type_args(&mut self) -> Option<Vec<TypeExpr>> {
+        let save = (self.pos, self.depth);
+        let mut v = vec![];
+        while let Ok(t) = self.ty() {
+            v.push(t);
+            if self.eat(",") {
+                continue;
+            }
+            if self.eat("]") && self.is("(") {
+                return Some(v);
+            }
+            break;
+        }
+        (self.pos, self.depth) = save;
+        None
+    }
+
     fn postfix(&mut self) -> R<Expr> {
         let mut e = self.atom()?;
         loop {
             if self.eat(".") {
                 let (n, s) = self.ident("a field or method name")?;
                 e = Expr { span: e.span.to(s), kind: Kind::Attr(Box::new(e), n, s) };
+            } else if self.eat("?") {
+                e = Expr { span: e.span.to(self.prev_span()), kind: Kind::Try(Box::new(e)) };
             } else if self.eat("[") {
-                let i = self.expr()?;
-                if self.is(":") {
-                    return Err(Diag::error(self.span(), "slice syntax is not supported")
-                        .help("use `.slice(start, end)` on strings, or index in a loop"));
+                let open = self.prev_span();
+                if let (Kind::Name(_) | Kind::Attr(..), Some(args)) = (&e.kind, self.type_args()) {
+                    e = Expr { span: e.span.to(self.prev_span()), kind: Kind::TypeArgs(Box::new(e), args) };
+                    continue;
                 }
-                let s = self.expect("]")?;
-                e = Expr { span: e.span.to(s), kind: Kind::Index(Box::new(e), Box::new(i)) };
+                let start = e.span;
+                let lo = if self.is(":") { None } else { Some(Box::new(self.expr()?)) };
+                let kind = if self.eat(":") {
+                    let hi = if self.is("]") { None } else { Some(Box::new(self.expr()?)) };
+                    if self.is(":") {
+                        return Err(Diag::error(self.span(), "slices have no step").help("use `range(start, end, step)` and index"));
+                    }
+                    Kind::Slice(Box::new(e), lo, hi)
+                } else {
+                    Kind::Index(Box::new(e), lo.unwrap())
+                };
+                let s = self.close("]", open)?;
+                e = Expr { span: start.to(s), kind };
             } else if self.eat("(") {
                 let open = self.prev_span();
                 let mut args = vec![];

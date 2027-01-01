@@ -1,0 +1,6 @@
+#! panic: slice 2:9 is out of range for length 3
+#! slice_range.wr:6
+def main():
+    xs = [1, 2, 3]
+    n = 9
+    print(len(xs[2:n]))

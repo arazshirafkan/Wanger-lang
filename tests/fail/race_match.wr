@@ -1,0 +1,22 @@
+#! would all modify `state`
+#! data race on `xs`
+#! would all modify `d`
+enum S:
+    On(n: int)
+    Off
+
+def main():
+    state = S.On(0)
+    xs = [1, 2, 3]
+    d: Dict[int, int] = Dict()
+    parallel for i in range(3):
+        match mut state:
+            case On(n):
+                n += 1
+            case Off:
+                pass
+    parallel for i in range(2):
+        for x in xs[i:]:
+            xs[i] = x
+    parallel for i in range(3):
+        d[i] = i

@@ -1,0 +1,16 @@
+#! cannot read `s` while it is being modified
+#! cannot modify `s` while it is borrowed
+struct S:
+    a: List[int]
+    b: List[int]
+
+def both(mut x: List[int], y: S):
+    x.append(y.b[0])
+
+def other_order(y: S, mut x: List[int]):
+    x.append(y.b[0])
+
+def main():
+    s = S([1], [2])
+    both(mut s.a, s)
+    other_order(s, mut s.a)

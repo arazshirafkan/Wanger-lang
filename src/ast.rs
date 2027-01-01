@@ -57,6 +57,13 @@ pub enum Kind {
     Name(String),
     Attr(Box<Expr>, String, Span),
     Index(Box<Expr>, Box<Expr>),
+    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>),
+    /// `name[types]` directly before a call.
+    TypeArgs(Box<Expr>, Vec<TypeExpr>),
+    /// `x?`
+    Try(Box<Expr>),
+    /// `item in container`; `true` for `not in`.
+    In(bool, Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Arg>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
     Logic(bool, Box<Expr>, Box<Expr>), // true = and
@@ -76,7 +83,7 @@ pub struct Arg {
 
 #[derive(Clone, Debug)]
 pub enum TypeExpr {
-    Name(String, Span),
+    Name(String, Span, Vec<TypeExpr>),
     List(Box<TypeExpr>),
 }
 
@@ -94,11 +101,21 @@ pub enum StmtKind {
     If { arms: Vec<(Expr, Vec<Stmt>)>, els: Option<Vec<Stmt>> },
     While { cond: Expr, body: Vec<Stmt> },
     For { var: (String, Span), is_mut: bool, parallel: bool, iter: Expr, body: Vec<Stmt> },
+    /// How the value is accessed: `None` if unspecified.
+    Match { on: Expr, conv: Option<Conv>, arms: Vec<Arm> },
     Return(Option<Expr>),
     Break,
     Continue,
     Pass,
     Assert(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub struct Arm {
+    /// `_` for the wildcard.
+    pub variant: (String, Span),
+    pub binds: Vec<(String, Span)>,
+    pub body: Vec<Stmt>,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +131,7 @@ pub struct Param {
 pub struct Func {
     pub name: String,
     pub span: Span,
+    pub tparams: Vec<String>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     /// `None` for `unsafe extern def`.
@@ -121,10 +139,21 @@ pub struct Func {
 }
 
 #[derive(Clone, Debug)]
+pub struct Field {
+    pub name: String,
+    pub span: Span,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+}
+
+/// `struct` or, if `variants` is set, `enum`.
+#[derive(Clone, Debug)]
 pub struct Struct {
     pub name: String,
     pub span: Span,
-    pub fields: Vec<(String, Span, TypeExpr)>,
+    pub tparams: Vec<String>,
+    pub fields: Vec<Field>,
+    pub variants: Option<Vec<(String, Span, Vec<Field>)>>,
     pub methods: Vec<Func>,
 }
 

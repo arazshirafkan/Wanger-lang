@@ -1,0 +1,106 @@
+enum Expr:
+    Num(value: int)
+    Var(name: str)
+    Add(args: List[Expr])
+    Neg(arg: List[Expr])
+    Zero
+
+    def eval(self, x: int) -> int:
+        match self:
+            case Num(v):
+                return v
+            case Var(_):
+                return x
+            case Add(args):
+                t = 0
+                for a in args:
+                    t += a.eval(x)
+                return t
+            case Neg(arg):
+                return 0 - arg[0].eval(x)
+            case Zero:
+                return 0
+
+# Variants share storage only between fields of the same type.
+enum Mixed:
+    A(x: int, y: str)
+    B(x: str, y: str, z: float)
+    C(x: List[str])
+    D
+
+enum Light:
+    Red
+    Green
+    Yellow(left: int)
+
+def step(mut l: Light):
+    match l:
+        case Red:
+            l = Light.Green
+        case Green:
+            l = Light.Yellow(2)
+        case Yellow(n):
+            l = Light.Red if n == 0 else Light.Yellow(n - 1)
+
+def describe(own m: Mixed) -> str:
+    match own m:
+        case A(x, y):
+            return f"A {x} " + y
+        case B(x, _, z):
+            return x + f" {z}"
+        case C(x):
+            return "+".join(x)
+        case _:
+            return "rest"
+
+def main():
+    e = Expr.Add([Expr.Num(5), Expr.Var("x"), Expr.Neg([Expr.Num(2)]), Expr.Zero])
+    assert e.eval(10) == 13
+    print(e)
+    assert e == e.clone()
+    assert e != Expr.Zero and Expr.Num(1) != Expr.Num(2)
+
+    ms = [Mixed.A(1, "one"), Mixed.B("p", "q", 0.5), Mixed.C(["u", "v"]), Mixed.D]
+    print(ms)
+    # Changing the variant in place drops the old payload.
+    match mut ms[0]:
+        case A(x, y):
+            x += 41
+            y += "!"
+        case _:
+            assert False
+    ms[3] = Mixed.C([])
+    match mut ms[3]:
+        case C(x):
+            x.append("new")
+        case _:
+            assert False
+    for m in ms:
+        print(describe(m.clone()))
+
+    l = Light.Red
+    seen = ""
+    for _i in range(6):
+        step(mut l)
+        match l:
+            case Red:
+                seen += "r"
+            case Green:
+                seen += "g"
+            case Yellow(n):
+                seen += f"y{n}"
+    assert seen == "gy2y1y0rg"
+
+    # `match` in a loop with break and continue.
+    total = 0
+    for m in ms:
+        match m:
+            case A(x, _):
+                total += x
+                continue
+            case C(_):
+                break
+            case _:
+                pass
+        total += 100
+    assert total == 142

@@ -1,0 +1,7 @@
+#! panic: integer overflow
+def main():
+    xs = [9223372036854775807, 1]
+    t = 0
+    for i in range(len(xs)):
+        t += xs[i]
+    print(t)

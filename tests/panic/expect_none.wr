@@ -1,0 +1,4 @@
+#! panic: the list has a seven
+def main():
+    i = [1, 2].index(7).expect("the list has a seven")
+    print(i)

@@ -1,0 +1,3 @@
+#! panic: called `unwrap` on `Err`: cannot read "/no/such/file"
+def main():
+    print(read_text("/no/such/file").unwrap())

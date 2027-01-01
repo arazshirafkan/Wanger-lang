@@ -1,0 +1,5 @@
+#! this `Result` is ignored, so a failure would go unnoticed
+#! `x` is not defined
+def main():
+    write_text("/nonexistent/x", "data")
+    x

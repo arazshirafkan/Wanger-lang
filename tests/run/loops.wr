@@ -1,0 +1,116 @@
+# Loops whose checks are decided up front must behave exactly like checked ones.
+struct Grid:
+    w: int
+    h: int
+    cells: List[float]
+
+def fill(mut g: Grid):
+    for y in range(g.h):
+        for x in range(g.w):
+            g.cells[y * g.w + x] = float(x - y)
+
+def reverse_copy(src: List[int], mut dst: List[int]):
+    n = len(src)
+    for i in range(n):
+        dst[n - 1 - i] = src[i]
+
+def strided(mut xs: List[int], from: int, k: int, n: int):
+    for i in range(n):
+        xs[from + i * k] += 1
+
+def rows(mut m: List[List[int]], r: int):
+    for j in range(len(m[r])):
+        m[r][j] = m[r - 1][j] + j
+
+# The list grows while it is indexed, so nothing may be decided in advance.
+def growing() -> int:
+    xs = [1]
+    for i in range(20):
+        xs.append(xs[i] + i)
+    return xs[20]
+
+# The list lives inside the loop.
+def inner_list(m: List[List[int]]) -> int:
+    t = 0
+    for i in range(len(m)):
+        row = m[i].clone()
+        t += row[i]
+    return t
+
+def changing_offset(xs: List[int]) -> int:
+    off = 0
+    t = 0
+    for i in range(4):
+        t += xs[off + i]
+        off += 1
+    return t
+
+def early_exit(xs: List[int], n: int) -> int:
+    # `n` is far beyond the end, but the loop stops in time.
+    for i in range(n):
+        if xs[i] == 0:
+            return i
+    return -1
+
+def guarded(xs: List[int], n: int) -> int:
+    t = 0
+    for i in range(n):
+        if i < len(xs):
+            t += xs[i]
+    return t
+
+def no_iterations(xs: List[int]) -> int:
+    for i in range(5, 5):
+        assert xs[i * 9223372036854775807] == 0
+    for i in range(3, -3):
+        assert xs[i] == 0
+    return len(xs)
+
+def big_values() -> int:
+    t = 0
+    for i in range(9223372036854775800, 9223372036854775807):
+        t += i - 9223372036854775800
+    return t
+
+def wrapping() -> int:
+    t = 0
+    for i in range(3):
+        t = t ^ (i *% 9223372036854775807)
+    return t
+
+def simd_sum(xs: List[float]) -> float:
+    acc = float4(0.0)
+    for i in range(len(xs) // 4):
+        acc += xs.load4(i * 4)
+    return acc.sum()
+
+def main():
+    g = Grid(3, 2, [0.0] * 6)
+    fill(mut g)
+    assert g.cells == [0.0, 1.0, 2.0, -1.0, 0.0, 1.0]
+    a = [1, 2, 3, 4, 5]
+    b = [0] * 5
+    reverse_copy(a, mut b)
+    assert b == [5, 4, 3, 2, 1]
+    c = [0] * 10
+    strided(mut c, 9, -3, 4)
+    strided(mut c, 0, 2, 5)
+    assert c == [2, 0, 1, 1, 1, 0, 2, 0, 1, 1]
+    m = [[1, 1, 1], [0, 0, 0], [2, 0, 0]]
+    rows(mut m, 1)
+    assert m[1] == [1, 2, 3]
+    assert growing() == 191
+    assert inner_list(m) == 3
+    assert changing_offset([1, 2, 3, 4, 5, 6, 7]) == 16
+    assert early_exit([4, 3, 0], 1000000) == 2
+    assert guarded(a, 50) == 15
+    assert no_iterations(a) == 5
+    assert big_values() == 21
+    print(wrapping())
+    assert simd_sum([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]) == 36.0
+    out = [0] * 1000
+    k = 3
+    n = len(out)
+    parallel for i in range(1000):
+        out[i] = i * k + n
+    assert out[999] == 3997

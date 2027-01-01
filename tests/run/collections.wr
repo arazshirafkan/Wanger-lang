@@ -1,0 +1,135 @@
+struct Point:
+    x: int
+    y: int
+
+enum Key:
+    Id(n: int)
+    Name(s: str)
+
+# A small generator, to compare against a simple model.
+struct Rng:
+    state: int
+
+    def next_below(mut self, n: int) -> int:
+        self.state = (self.state *% 6364136223846793005 +% 1442695040888963407) & 9223372036854775807
+        return (self.state >> 20) % n
+
+def check_dict():
+    # Compare with a list-of-pairs model through many random operations.
+    rng = Rng(7)
+    d: Dict[int, str] = Dict()
+    keys: List[int] = []
+    vals: List[str] = []
+    for step in range(20000):
+        k = rng.next_below(300)
+        at = keys.index(k)
+        op = rng.next_below(10)
+        if op < 6:
+            v = str(step)
+            match at:
+                case Some(i):
+                    vals[i] = v.clone()
+                case None:
+                    keys.append(k)
+                    vals.append(v.clone())
+            d[k] = v
+        elif op < 9:
+            removed = d.remove(k)
+            match at:
+                case Some(i):
+                    assert removed == Some(vals[i].clone())
+                    last = len(keys) - 1
+                    keys.swap(i, last)
+                    vals.swap(i, last)
+                    keys.pop()
+                    vals.pop()
+                case None:
+                    assert removed.is_none()
+        else:
+            assert d.contains(k) == at.is_some()
+            match at:
+                case Some(i):
+                    assert d[k] == vals[i]
+                case None:
+                    assert d.get(k).is_none()
+        assert len(d) == len(keys)
+    assert d.keys() == keys and d.values() == vals
+
+def check_sort():
+    rng = Rng(3)
+    for n in [0, 1, 2, 3, 15, 16, 17, 100, 1000, 5000]:
+        for shape in range(4):
+            xs: List[int] = []
+            for i in range(n):
+                xs.append([rng.next_below(1000000), i, n - i, i % 3][shape])
+            sum = 0
+            for x in xs:
+                sum += x
+            xs.sort()
+            for i in range(1, n):
+                assert xs[i - 1] <= xs[i]
+            for x in xs:
+                sum -= x
+            assert sum == 0
+
+def main():
+    check_dict()
+    check_sort()
+
+    d: Dict[str, int] = Dict()
+    d["one"] = 1
+    d["two"] = 2
+    d["one"] += 10
+    print(d, d.get("one"), d.get("three"), d.get_or("three", 3))
+    assert "two" in d and "three" not in d
+    lists: Dict[str, List[int]] = Dict()
+    lists["a"] = []
+    lists["a"].append(5)
+    lists["a"].append(6)
+    assert lists["a"] == [5, 6] and lists["a"][1] == 6
+    c = lists.clone()
+    lists["a"].clear()
+    assert len(c["a"]) == 2 and len(lists["a"]) == 0
+    d.clear()
+    assert len(d) == 0 and "one" not in d
+    d["again"] = 1
+    assert d["again"] == 1
+
+    pts = Dict[Point, str]()
+    pts[Point(1, 2)] = "a"
+    assert pts[Point(1, 2)] == "a" and Point(2, 1) not in pts
+    ks: Set[Key] = Set()
+    assert ks.add(Key.Id(1)) and ks.add(Key.Name("n")) and not ks.add(Key.Id(1))
+    assert Key.Name("n") in ks and Key.Name("m") not in ks
+    assert ks.remove(Key.Id(1)) and not ks.remove(Key.Id(1))
+    print(ks, len(ks))
+    for k in ks:
+        assert k == Key.Name("n")
+    assert hash([1, 2]) == hash([1, 2]) and hash("ab") != hash("ba")
+
+    xs = [4, 5, 6]
+    xs.insert(0, 3)
+    xs.insert(4, 7)
+    assert xs == [3, 4, 5, 6, 7]
+    assert xs.remove(1) == 4 and xs == [3, 5, 6, 7]
+    xs.reverse()
+    assert xs == [7, 6, 5, 3]
+    xs.extend([1, 1])
+    assert xs.index(1) == Some(4) and xs.index(9).is_none() and 5 in xs and 4 not in xs
+    words = ["pear", "fig", "apple", "fig"]
+    words.sort()
+    assert words == ["apple", "fig", "fig", "pear"]
+
+    s = "  Hello, World\t\n"
+    assert s.trim() == "Hello, World" and "   ".trim() == ""
+    assert s.trim().upper() == "HELLO, WORLD" and s.trim().lower() == "hello, world"
+    assert "a-b-c".replace("-", "+") == "a+b+c" and "ab".repeat(3) == "ababab"
+    assert "a\nb\r\n\nc".lines() == ["a", "b", "", "c"] and len("".lines()) == 0
+    assert " a  bc d ".words() == ["a", "bc", "d"]
+    assert "hello".starts_with("he") and not "h".starts_with("he") and "hello".ends_with("lo")
+    assert "ell" in "hello" and "elx" not in "hello" and "" in "x"
+    assert ", ".join(["a", "b"]) == "a, b" and ",".join([]) == ""
+    t = ""
+    t.push("x")
+    t.push(byte(33))
+    assert t == "x!"

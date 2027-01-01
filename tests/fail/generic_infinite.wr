@@ -1,0 +1,10 @@
+#! needs an endless series of types
+struct Wrap[T]:
+    v: T
+
+def f[T](n: int, own x: T):
+    if n > 0:
+        f(n - 1, Wrap(x))
+
+def main():
+    f(3, 1)

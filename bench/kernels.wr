@@ -1,0 +1,95 @@
+# Small loops over data that fits in the cache, to see the cost of safety checks without memory
+# bandwidth hiding it. Uses only 0.1 syntax so old compilers can run it. See bench/loop_checks.py.
+
+def axpy(mut y: List[float], x: List[float], a: float):
+    for i in range(len(y)):
+        y[i] += a * x[i]
+
+def stencil(mut out: List[float], x: List[float]):
+    for i in range(1, len(x) - 1):
+        out[i] = 0.25 * x[i - 1] + 0.5 * x[i] + 0.25 * x[i + 1]
+
+def row_add(mut c: List[float], b: List[float], n: int, row: int, x: float):
+    for j in range(n):
+        c[row * n + j] += x * b[j]
+
+def dot(x: List[float], y: List[float]) -> float:
+    s = 0.0
+    for i in range(len(x)):
+        s += x[i] * y[i]
+    return s
+
+def sum_int(x: List[int]) -> int:
+    s = 0
+    for i in range(len(x)):
+        s += x[i]
+    return s
+
+def xor_bytes(s: str) -> int:
+    h = 0
+    for i in range(len(s)):
+        h ^= int(s[i])
+    return h
+
+# The index is data, so its check can never be removed.
+def gather(x: List[float], idx: List[int]) -> float:
+    s = 0.0
+    for i in range(len(idx)):
+        s += x[idx[i]]
+    return s
+
+# Very short inner loops: the up-front test costs more than it can save.
+def short_loops(mut x: List[float]):
+    for i in range(len(x) // 4):
+        for k in range(4):
+            x[i * 4 + k] += 1.0
+
+def report(name: str, start: float):
+    print(f"{name} {(clock() - start) * 1000.0:.3f}")
+
+def main():
+    # Not a constant the optimizer can see.
+    n = 4096 + len(args())
+    m = n + len(args())
+    reps = 3000
+    x = [float(i % 13) for i in range(n)]
+    y = [float(i % 7) for i in range(m)]
+    ints = [i % 1000 for i in range(n)]
+    idx = [i * 7 % n for i in range(n)]
+    text = ""
+    for i in range(n):
+        text += "a" if i % 3 == 0 else "b"
+    sink = 0.0
+    t = clock()
+    for r in range(reps):
+        axpy(mut y, x, 1e-9)
+    report("axpy", t)
+    t = clock()
+    for r in range(reps):
+        stencil(mut y, x)
+    report("stencil", t)
+    t = clock()
+    for r in range(reps):
+        row_add(mut y, x, 1024, r % 4, 1e-9)
+    report("row_add", t)
+    t = clock()
+    for r in range(reps):
+        sink += dot(x, y)
+    report("dot", t)
+    t = clock()
+    for r in range(reps):
+        sink += float(sum_int(ints))
+    report("sum_int", t)
+    t = clock()
+    for r in range(reps):
+        sink += float(xor_bytes(text))
+    report("xor_bytes", t)
+    t = clock()
+    for r in range(reps):
+        sink += gather(x, idx)
+    report("gather", t)
+    t = clock()
+    for r in range(reps):
+        short_loops(mut y)
+    report("short_loops", t)
+    assert sink > 0.0

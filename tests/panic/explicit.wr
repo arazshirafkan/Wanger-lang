@@ -1,0 +1,5 @@
+#! panic: state 7 is impossible
+#! explicit.wr:5
+def main():
+    n = 7
+    panic(f"state {n} is impossible")

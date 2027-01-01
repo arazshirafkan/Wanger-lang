@@ -1,0 +1,28 @@
+#! cannot apply `<` to `Point` and `Point`
+#! needed by this use of `smaller[Point]`
+#! define `def less(self, other: ...) -> bool` in the type
+#! cannot infer type parameter `T` of `make`
+#! `Box` takes 1 type argument, found 2
+#! expected `int`, found `str`
+#! `Box[float]` cannot be hashed
+struct Point:
+    x: int
+
+struct Box[T]:
+    v: T
+
+def smaller[T](a: T, b: T) -> bool:
+    return a < b
+
+def make[T]() -> List[T]:
+    return []
+
+def same[T](a: T, b: T) -> bool:
+    return a == b
+
+def main():
+    print(smaller(Point(1), Point(2)))
+    xs = make()
+    b: Box[int, int] = Box(1)
+    print(same(1, "x"))
+    print(hash(Box(1.5)))

@@ -1,0 +1,107 @@
+enum ConfigError:
+    Missing(key: str)
+    Bad(key: str, text: str)
+
+struct Config:
+    name: str
+    size: int
+
+def lookup(lines: List[str], key: str) -> Result[str, ConfigError]:
+    for l in lines:
+        parts = l.split("=")
+        if parts[0] == key:
+            return Ok(parts[1].clone())
+    return Err(ConfigError.Missing(key.clone()))
+
+def load(lines: List[str]) -> Result[Config, ConfigError]:
+    name = lookup(lines, "name")?
+    text = lookup(lines, "size")?
+    match parse_int(text):
+        case Ok(size):
+            return Ok(Config(name, size))
+        case Err(_):
+            return Err(ConfigError.Bad("size", text.clone()))
+
+def fail(n: int) -> Result[str]:
+    if n > 0:
+        return Err(Error(f"failure {n}"))
+    return Ok("fine" + str(n))
+
+# Early returns from the middle of expressions must free what was already computed.
+def leaky(n: int) -> Result[List[str]]:
+    big = "moved into the list " + str(n)
+    xs = [big, "first" + str(n), fail(0)?, fail(n)?]
+    return Ok(xs)
+
+def leaky_text(n: int) -> Result[str]:
+    return Ok(f"prefix {n} {fail(0)?} {fail(n)?}")
+
+def leaky_call(n: int) -> Result[int]:
+    return Ok(take("owned " + str(n), fail(n)?))
+
+def take(own a: str, own b: str) -> int:
+    return len(a) + len(b)
+
+def leaky_assign(n: int) -> Result[None]:
+    table = [["a"], ["b"]]
+    table[index(n)?] = ["new" + str(n)]
+    assert table == [["a"], ["new0"]]
+    return Ok()
+
+def index(n: int) -> Result[int]:
+    if n > 0:
+        return Err(Error("no index"))
+    return Ok(1)
+
+def first_even(xs: List[int]) -> Option[int]:
+    for x in xs:
+        if x % 2 == 0:
+            return Some(x)
+    return None
+
+def double_first_even(xs: List[int]) -> Option[int]:
+    return Some(first_even(xs)? * 2)
+
+def in_loop(xs: List[str]) -> Result[int]:
+    total = 0
+    for x in xs:
+        label = "parsing " + x
+        total += parse_int(x).context(label)?
+    return Ok(total)
+
+def main():
+    print(load(["name=ok", "size=12"]))
+    print(load(["name=ok"]))
+    print(load(["name=ok", "size=12x"]))
+    print(leaky(0), leaky(1))
+    print(leaky_text(0), leaky_text(2))
+    print(leaky_call(0), leaky_call(3))
+    print(leaky_assign(0), leaky_assign(1))
+    assert double_first_even([3, 4]).unwrap() == 8
+    assert double_first_even([3]).is_none()
+    print(in_loop(["1", "2"]), in_loop(["1", "x", "3"]))
+
+    assert parse_int(" -42\n").unwrap() == -42
+    assert parse_int("-9223372036854775808").unwrap() == -9223372036854775807 - 1
+    for bad in ["", "-", "9223372036854775808", "1 2", "0x10"]:
+        assert parse_int(bad).is_err()
+    assert parse_float("2.5e3").unwrap() == 2500.0
+    assert parse_float("2.5z").is_err() and parse_float("").is_err()
+
+    e = read_text("/definitely/not/here").err().unwrap()
+    assert e.kind == ErrorKind.NotFound
+    assert write_text("/definitely/not/here", "x").is_err()
+    assert read_text("nul\0byte").err().unwrap().kind == ErrorKind.InvalidInput
+    assert remove_file("/definitely/not/here").err().unwrap().kind == ErrorKind.NotFound
+
+    o = Some("x")
+    assert o.is_some() and not o.is_none()
+    assert o.unwrap_or("y") == "x"
+    n: Option[str] = None
+    assert n.clone().unwrap_or("y") == "y"
+    print(n.ok_or("nothing there"))
+    r: Result[str] = Ok("v")
+    assert r.is_ok() and r.clone().ok().unwrap() == "v" and r.err().is_none()
+    assert fail(1).unwrap_or("other") == "other"
+    assert env("SURELY_UNSET_VARIABLE").is_none()
+    assert env("PATH").is_some()

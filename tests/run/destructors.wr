@@ -1,0 +1,67 @@
+struct Guard:
+    name: str
+
+    def drop(mut self):
+        print("drop " + self.name)
+
+struct Countdown:
+    left: int
+
+    def next(mut self) -> Option[int]:
+        if self.left == 0:
+            return None
+        self.left -= 1
+        return Some(self.left)
+
+struct Guards:
+    n: int
+
+    def next(mut self) -> Option[Guard]:
+        self.n += 1
+        return Some(Guard(f"item {self.n}"))
+
+def consume(own g: Guard):
+    print("consume " + g.name)
+
+def early(n: int) -> Result[int]:
+    _a = Guard("a")
+    if n == 0:
+        return Ok(0)
+    _b = Guard("b")
+    parse_int("x")?
+    _c = Guard("c")
+    return Ok(1)
+
+def maybe_move(move: bool):
+    g = Guard("conditional")
+    if move:
+        consume(g)
+    print("end of maybe_move")
+
+def main():
+    print(early(0))
+    print(early(1))
+    maybe_move(True)
+    maybe_move(False)
+    g = Guard("old")
+    g = Guard("new")
+    gs = [Guard("x"), Guard("y")]
+    gs.append(Guard("z"))
+    gs[0] = Guard("x2")
+    _popped = gs.pop()
+    print("list made")
+    o = Some(Guard("optional"))
+    match own o:
+        case Some(_):
+            print("matched")
+        case None:
+            pass
+    total = 0
+    for i in Countdown(4):
+        total += i
+    assert total == 6
+    assert [i * i for i in Countdown(3)] == [4, 1, 0]
+    for x in Guards(0):
+        if x.name == "item 2":
+            break
+    print("end of main " + g.name)

@@ -1,0 +1,616 @@
+# The Wanger standard library. Written in Wanger and compiled with every program; only what a
+# program uses ends up in its executable. Names starting with `_` are internal.
+
+# ---- optional values and recoverable errors ----
+
+enum Option[T]:
+    Some(value: T)
+    None
+
+    def is_some(self) -> bool:
+        match self:
+            case Some(_):
+                return True
+            case None:
+                return False
+
+    def is_none(self) -> bool:
+        return not self.is_some()
+
+    def unwrap_or(own self, own default: T) -> T:
+        match own self:
+            case Some(value):
+                return value
+            case None:
+                return default
+
+    def ok_or(own self, message: str) -> Result[T]:
+        match own self:
+            case Some(value):
+                return Ok(value)
+            case None:
+                return Err(Error(message.clone()))
+
+enum Result[T, E]:
+    Ok(value: T)
+    Err(error: E)
+
+    def is_ok(self) -> bool:
+        match self:
+            case Ok(_):
+                return True
+            case Err(_):
+                return False
+
+    def is_err(self) -> bool:
+        return not self.is_ok()
+
+    def unwrap_or(own self, own default: T) -> T:
+        match own self:
+            case Ok(value):
+                return value
+            case Err(_):
+                return default
+
+    def ok(own self) -> Option[T]:
+        match own self:
+            case Ok(value):
+                return Some(value)
+            case Err(_):
+                return None
+
+    def err(own self) -> Option[E]:
+        match own self:
+            case Ok(_):
+                return None
+            case Err(error):
+                return Some(error)
+
+    # Say what was being attempted: "MESSAGE: original error".
+    def context(own self, message: str) -> Result[T, E]:
+        match own self:
+            case Ok(value):
+                return Ok(value)
+            case Err(error):
+                return Err(error.context(message))
+
+# The value of `Ok()` for functions that only succeed or fail: `Result[None]`.
+enum Nothing:
+    Nothing
+
+enum ErrorKind:
+    NotFound
+    ConnectionRefused
+    ConnectionClosed
+    PermissionDenied
+    AlreadyExists
+    TimedOut
+    InvalidInput
+    Other
+
+struct Error:
+    message: str
+    kind: ErrorKind = ErrorKind.Other
+
+    def context(own self, message: str) -> Error:
+        return Error(f"{message}: {self.message}", self.kind)
+
+def _error_kind(code: int) -> ErrorKind:
+    k = wr_error_kind(code)
+    if k == 0:
+        return ErrorKind.NotFound
+    if k == 1:
+        return ErrorKind.ConnectionRefused
+    if k == 2:
+        return ErrorKind.ConnectionClosed
+    if k == 3:
+        return ErrorKind.PermissionDenied
+    if k == 4:
+        return ErrorKind.AlreadyExists
+    if k == 5:
+        return ErrorKind.TimedOut
+    if k == 6:
+        return ErrorKind.InvalidInput
+    return ErrorKind.Other
+
+def _os_error(what: str, code: int) -> Error:
+    message = f"{what}: "
+    wr_strerror(code, mut message)
+    return Error(message, _error_kind(code))
+
+# `main` returned a Result.
+def _report[T, E](r: Result[T, E]):
+    match r:
+        case Ok(_):
+            pass
+        case Err(error):
+            wr_eprint(f"error: {error}")
+            wr_exit(1)
+
+unsafe extern def wr_error_kind(code: int) -> int
+unsafe extern def wr_strerror(code: int, mut out: str)
+unsafe extern def wr_eprint(s: str)
+unsafe extern def wr_exit(code: int)
+
+# ---- process, files, console ----
+
+unsafe extern def wr_read_text(path: str, mut out: str) -> int
+unsafe extern def wr_write_text(path: str, data: str, append: bool) -> int
+unsafe extern def wr_remove_file(path: str) -> int
+unsafe extern def wr_read_line(mut out: str) -> int
+unsafe extern def wr_env(name: str, mut out: str) -> bool
+unsafe extern def wr_parse_int(s: str, mut out: int) -> bool
+unsafe extern def wr_parse_float(s: str, mut out: float) -> bool
+
+def read_text(path: str) -> Result[str]:
+    out = ""
+    code = wr_read_text(path, mut out)
+    if code != 0:
+        return Err(_os_error(f"cannot read \"{path}\"", code))
+    return Ok(out)
+
+def write_text(path: str, data: str) -> Result[None]:
+    code = wr_write_text(path, data, False)
+    if code != 0:
+        return Err(_os_error(f"cannot write \"{path}\"", code))
+    return Ok()
+
+def append_text(path: str, data: str) -> Result[None]:
+    code = wr_write_text(path, data, True)
+    if code != 0:
+        return Err(_os_error(f"cannot append to \"{path}\"", code))
+    return Ok()
+
+def remove_file(path: str) -> Result[None]:
+    code = wr_remove_file(path)
+    if code != 0:
+        return Err(_os_error(f"cannot remove \"{path}\"", code))
+    return Ok()
+
+# The next line of standard input without its newline; `None` at the end.
+def read_line() -> Result[Option[str]]:
+    out = ""
+    r = wr_read_line(mut out)
+    if r < 0:
+        return Err(_os_error("cannot read standard input", 0 - r))
+    if r == 0:
+        return Ok(None)
+    return Ok(Some(out))
+
+# Print to standard error.
+def eprint(message: str):
+    wr_eprint(message)
+
+# End the process now. Destructors of live values do not run.
+def exit(code: int):
+    wr_exit(code)
+
+def env(name: str) -> Option[str]:
+    out = ""
+    if wr_env(name, mut out):
+        return Some(out)
+    return None
+
+def parse_int(s: str) -> Result[int]:
+    v = 0
+    if wr_parse_int(s, mut v):
+        return Ok(v)
+    return Err(Error(f"not a valid int: \"{s}\"", ErrorKind.InvalidInput))
+
+def parse_float(s: str) -> Result[float]:
+    v = 0.0
+    if wr_parse_float(s, mut v):
+        return Ok(v)
+    return Err(Error(f"not a valid float: \"{s}\"", ErrorKind.InvalidInput))
+
+# ---- str methods: `s.NAME(...)` calls `str_NAME(s, ...)` ----
+
+unsafe extern def wr_str_push(mut s: str, b: byte)
+
+def str_push(mut s: str, b: byte):
+    wr_str_push(mut s, b)
+
+def str_contains(s: str, part: str) -> bool:
+    return s.find(part) >= 0
+
+def str_starts_with(s: str, prefix: str) -> bool:
+    return len(s) >= len(prefix) and s[:len(prefix)] == prefix
+
+def str_ends_with(s: str, suffix: str) -> bool:
+    return len(s) >= len(suffix) and s[len(s) - len(suffix):] == suffix
+
+def _is_space(b: byte) -> bool:
+    return b == " " or b == "\n" or b == "\t" or b == "\r"
+
+def str_trim(s: str) -> str:
+    a = 0
+    b = len(s)
+    while a < b and _is_space(s[a]):
+        a += 1
+    while b > a and _is_space(s[b - 1]):
+        b -= 1
+    return s[a:b]
+
+# ASCII letters only; other bytes are kept.
+def str_upper(s: str) -> str:
+    out = ""
+    for i in range(len(s)):
+        c = int(s[i])
+        out.push(byte(c - 32) if c >= 97 and c <= 122 else s[i])
+    return out
+
+def str_lower(s: str) -> str:
+    out = ""
+    for i in range(len(s)):
+        c = int(s[i])
+        out.push(byte(c + 32) if c >= 65 and c <= 90 else s[i])
+    return out
+
+def str_replace(s: str, old: str, new: str) -> str:
+    return new.join(s.split(old))
+
+def str_repeat(s: str, n: int) -> str:
+    out = ""
+    for _i in range(n):
+        out += s
+    return out
+
+def str_join(s: str, parts: List[str]) -> str:
+    out = ""
+    for i in range(len(parts)):
+        if i > 0:
+            out += s
+        out += parts[i]
+    return out
+
+# Lines without their terminators ("\n" or "\r\n").
+def str_lines(s: str) -> List[str]:
+    out: List[str] = []
+    start = 0
+    for i in range(len(s)):
+        if s[i] == "\n":
+            end = i - 1 if i > start and s[i - 1] == "\r" else i
+            out.append(s[start:end])
+            start = i + 1
+    if start < len(s):
+        out.append(s[start:])
+    return out
+
+# Fields separated by any amount of white space.
+def str_words(s: str) -> List[str]:
+    out: List[str] = []
+    start = 0
+    for i in range(len(s)):
+        if _is_space(s[i]):
+            if i > start:
+                out.append(s[start:i])
+            start = i + 1
+    if start < len(s):
+        out.append(s[start:])
+    return out
+
+# ---- List methods: `xs.NAME(...)` calls `list_NAME(xs, ...)` ----
+
+def list_index[T](xs: List[T], x: T) -> Option[int]:
+    for i in range(len(xs)):
+        if xs[i] == x:
+            return Some(i)
+    return None
+
+def list_contains[T](xs: List[T], x: T) -> bool:
+    return xs.index(x).is_some()
+
+def list_reverse[T](mut xs: List[T]):
+    n = len(xs)
+    for i in range(n // 2):
+        xs.swap(i, n - 1 - i)
+
+# Insert before position `i`; later elements move up.
+def list_insert[T](mut xs: List[T], i: int, own x: T):
+    if i < 0 or i > len(xs):
+        panic(f"insert position {i} is out of bounds for length {len(xs)}")
+    xs.append(x)
+    for k in range(len(xs) - 1, i, -1):
+        xs.swap(k, k - 1)
+
+# Take out the element at `i`; later elements move down.
+def list_remove[T](mut xs: List[T], i: int) -> T:
+    if i < 0 or i >= len(xs):
+        panic(f"index {i} is out of bounds for length {len(xs)}")
+    for k in range(i, len(xs) - 1):
+        xs.swap(k, k + 1)
+    return xs.pop()
+
+# Append copies of all elements of `ys`.
+def list_extend[T](mut xs: List[T], ys: List[T]):
+    for y in ys:
+        xs.append(y.clone())
+
+# Sort in place by `<`. Equal elements may change their relative order.
+# Quicksort; insertion sort for short runs; heapsort if the pivots keep being bad, so the worst case
+# stays O(n log n).
+def list_sort[T](mut xs: List[T]):
+    depth = 2
+    n = len(xs)
+    while n > 1:
+        n >>= 1
+        depth += 2
+    _sort_range(mut xs, 0, len(xs), depth)
+
+def _sort_range[T](mut xs: List[T], start: int, stop: int, depth: int):
+    lo = start
+    hi = stop
+    limit = depth
+    while hi - lo > 16:
+        if limit == 0:
+            _heap_sort(mut xs, lo, hi)
+            return
+        limit -= 1
+        # Median of three as pivot, parked at `lo`.
+        mid = lo + (hi - lo) // 2
+        if xs[mid] < xs[lo]:
+            xs.swap(mid, lo)
+        if xs[hi - 1] < xs[lo]:
+            xs.swap(hi - 1, lo)
+        if xs[hi - 1] < xs[mid]:
+            xs.swap(hi - 1, mid)
+        xs.swap(lo, mid)
+        i = lo
+        j = hi
+        while True:
+            i += 1
+            while i < hi and xs[i] < xs[lo]:
+                i += 1
+            j -= 1
+            while xs[lo] < xs[j]:
+                j -= 1
+            if i >= j:
+                break
+            xs.swap(i, j)
+        xs.swap(lo, j)
+        # Recurse into the smaller part to bound the stack.
+        if j - lo < hi - j:
+            _sort_range(mut xs, lo, j, limit)
+            lo = j + 1
+        else:
+            _sort_range(mut xs, j + 1, hi, limit)
+            hi = j
+    for k in range(lo + 1, hi):
+        m = k
+        while m > lo and xs[m] < xs[m - 1]:
+            xs.swap(m, m - 1)
+            m -= 1
+
+def _heap_sort[T](mut xs: List[T], lo: int, hi: int):
+    n = hi - lo
+    for i in range(n // 2 - 1, -1, -1):
+        _sift_down(mut xs, lo, i, n)
+    for end in range(n - 1, 0, -1):
+        xs.swap(lo, lo + end)
+        _sift_down(mut xs, lo, 0, end)
+
+def _sift_down[T](mut xs: List[T], lo: int, start: int, n: int):
+    i = start
+    while 2 * i + 1 < n:
+        child = 2 * i + 1
+        if child + 1 < n and xs[lo + child] < xs[lo + child + 1]:
+            child += 1
+        if not (xs[lo + i] < xs[lo + child]):
+            return
+        xs.swap(lo + i, lo + child)
+        i = child
+
+# ---- Dict and Set ----
+
+# Entries are stored densely in insertion order; `_table` maps hashes to entry number + 1 (0: free) by
+# linear probing. Removing an entry moves the last one into its place.
+struct Dict[K, V]:
+    _keys: List[K] = []
+    _vals: List[V] = []
+    _hashes: List[int] = []
+    _table: List[int] = []
+
+    def len(self) -> int:
+        return len(self._keys)
+
+    # Entry number of `key`, or -1. `d[key]` is `d._vals[d.slot(key)]`.
+    def slot(self, key: K) -> int:
+        n = len(self._table)
+        if n == 0:
+            return -1
+        h = hash(key)
+        mask = n - 1
+        i = h & mask
+        while True:
+            e = self._table[i] - 1
+            if e < 0:
+                return -1
+            if self._hashes[e] == h and self._keys[e] == key:
+                return e
+            i = (i + 1) & mask
+
+    def contains(self, key: K) -> bool:
+        return self.slot(key) >= 0
+
+    # A copy of the value for `key`.
+    def get(self, key: K) -> Option[V]:
+        i = self.slot(key)
+        if i < 0:
+            return None
+        return Some(self._vals[i].clone())
+
+    def get_or(self, key: K, own default: V) -> V:
+        i = self.slot(key)
+        if i < 0:
+            return default
+        return self._vals[i].clone()
+
+    # Insert or replace; same as `d[key] = value`.
+    def set(mut self, own key: K, own value: V):
+        i = self.slot(key)
+        if i >= 0:
+            self._vals[i] = value
+            return
+        if (len(self._keys) + 1) * 4 > len(self._table) * 3:
+            self._grow()
+        h = hash(key)
+        self._place(h, len(self._keys) + 1)
+        self._keys.append(key)
+        self._vals.append(value)
+        self._hashes.append(h)
+
+    # Remove `key` and return its value.
+    def remove(mut self, key: K) -> Option[V]:
+        i = self.slot(key)
+        if i < 0:
+            return None
+        self._erase(self._position(i))
+        last = len(self._keys) - 1
+        if i != last:
+            self._table[self._position(last)] = i + 1
+            self._keys.swap(i, last)
+            self._vals.swap(i, last)
+            self._hashes.swap(i, last)
+        self._hashes.pop()
+        self._keys.pop()
+        return Some(self._vals.pop())
+
+    def clear(mut self):
+        self._keys.clear()
+        self._vals.clear()
+        self._hashes.clear()
+        self._table.clear()
+
+    def keys(self) -> List[K]:
+        return self._keys.clone()
+
+    def values(self) -> List[V]:
+        return self._vals.clone()
+
+    # Where entry `e` is recorded in the table.
+    def _position(self, e: int) -> int:
+        mask = len(self._table) - 1
+        i = self._hashes[e] & mask
+        while self._table[i] != e + 1:
+            i = (i + 1) & mask
+        return i
+
+    def _place(mut self, h: int, number: int):
+        mask = len(self._table) - 1
+        i = h & mask
+        while self._table[i] != 0:
+            i = (i + 1) & mask
+        self._table[i] = number
+
+    def _grow(mut self):
+        self._table = [0] * max(8, len(self._table) * 2)
+        for e in range(len(self._hashes)):
+            self._place(self._hashes[e], e + 1)
+
+    # Free table position `hole`, moving later entries of the probe chain back.
+    def _erase(mut self, start: int):
+        mask = len(self._table) - 1
+        hole = start
+        i = (hole + 1) & mask
+        while self._table[i] != 0:
+            home = self._hashes[self._table[i] - 1] & mask
+            if ((i - home) & mask) >= ((i - hole) & mask):
+                self._table[hole] = self._table[i]
+                hole = i
+            i = (i + 1) & mask
+        self._table[hole] = 0
+
+struct Set[T]:
+    _items: Dict[T, bool] = Dict()
+
+    def len(self) -> int:
+        return len(self._items)
+
+    def contains(self, x: T) -> bool:
+        return self._items.contains(x)
+
+    # False if it was already there.
+    def add(mut self, own x: T) -> bool:
+        if self._items.contains(x):
+            return False
+        self._items.set(x, True)
+        return True
+
+    # False if it was not there.
+    def remove(mut self, x: T) -> bool:
+        return self._items.remove(x).is_some()
+
+    def clear(mut self):
+        self._items.clear()
+
+    def to_list(self) -> List[T]:
+        return self._items.keys()
+
+# ---- TCP ----
+
+unsafe extern def wr_tcp_connect(host: str, port: int) -> int
+unsafe extern def wr_tcp_listen(host: str, port: int) -> int
+unsafe extern def wr_tcp_accept(fd: int) -> int
+unsafe extern def wr_tcp_port(fd: int) -> int
+unsafe extern def wr_tcp_read(fd: int, max: int, mut out: str) -> int
+unsafe extern def wr_tcp_write(fd: int, data: str) -> int
+unsafe extern def wr_tcp_timeout(fd: int, seconds: float) -> int
+unsafe extern def wr_tcp_close(fd: int)
+
+# A connection. Closed when it goes out of scope.
+struct TcpStream:
+    _fd: int
+
+    # Up to `max` bytes as soon as some arrive; "" once the other side has finished sending.
+    def read(mut self, max: int) -> Result[str]:
+        out = ""
+        r = wr_tcp_read(self._fd, max, mut out)
+        if r < 0:
+            return Err(_os_error("cannot read from connection", 0 - r))
+        return Ok(out)
+
+    # Send all of `data`.
+    def write(mut self, data: str) -> Result[None]:
+        r = wr_tcp_write(self._fd, data)
+        if r < 0:
+            return Err(_os_error("cannot write to connection", 0 - r))
+        return Ok()
+
+    # Make reads and writes that take longer fail with `ErrorKind.TimedOut`. 0 waits forever.
+    def set_timeout(mut self, seconds: float) -> Result[None]:
+        r = wr_tcp_timeout(self._fd, seconds)
+        if r < 0:
+            return Err(_os_error("cannot set timeout", 0 - r))
+        return Ok()
+
+    def drop(mut self):
+        wr_tcp_close(self._fd)
+
+struct TcpListener:
+    _fd: int
+
+    # Wait for the next connection. Several threads may wait at once.
+    def accept(self) -> Result[TcpStream]:
+        fd = wr_tcp_accept(self._fd)
+        if fd < 0:
+            return Err(_os_error("cannot accept connection", 0 - fd))
+        return Ok(TcpStream(fd))
+
+    # The port listened on; useful after listening on port 0, which picks a free one.
+    def port(self) -> int:
+        return wr_tcp_port(self._fd)
+
+    def drop(mut self):
+        wr_tcp_close(self._fd)
+
+def tcp_connect(host: str, port: int) -> Result[TcpStream]:
+    fd = wr_tcp_connect(host, port)
+    if fd < 0:
+        return Err(_os_error(f"cannot connect to {host}:{port}", 0 - fd))
+    return Ok(TcpStream(fd))
+
+def tcp_listen(host: str, port: int) -> Result[TcpListener]:
+    fd = wr_tcp_listen(host, port)
+    if fd < 0:
+        return Err(_os_error(f"cannot listen on {host}:{port}", 0 - fd))
+    return Ok(TcpListener(fd))
