@@ -1,0 +1,38 @@
+{
+ "hello": {
+  "ratio": 0.66,
+  "size": 5784
+ },
+ "fib": {
+  "ratio": 1.613,
+  "size": 7688
+ },
+ "nbody": {
+  "ratio": 1.177,
+  "size": 12640
+ },
+ "sieve": {
+  "ratio": 1.076,
+  "size": 8256
+ },
+ "matmul": {
+  "ratio": 1.125,
+  "size": 10168
+ },
+ "qsort": {
+  "ratio": 1.052,
+  "size": 10152
+ },
+ "trees": {
+  "ratio": 0.778,
+  "size": 8312
+ },
+ "mandel": {
+  "ratio": 0.967,
+  "size": 9768
+ },
+ "fileio": {
+  "ratio": 1.32,
+  "size": 11624
+ }
+}

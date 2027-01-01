@@ -11,6 +11,7 @@ time before it is reported.
 """
 import argparse
 import json
+import statistics
 import sys
 
 from common import BENCHES, OUT, ROOT, build, measure
@@ -19,12 +20,12 @@ BASELINE = ROOT / "bench" / "baseline.json"
 
 
 def ratio(built, bench, rounds):
-    best = {}
+    wall = {lang: [] for lang in built}
     for _ in range(rounds):
         for lang, b in built.items():
-            m = measure(b["run"] + BENCHES[bench])
-            best[lang] = min(best.get(lang, 1e9), m["wall"])
-    return best["wanger"] / best["cpp"]
+            wall[lang].append(measure(b["run"] + BENCHES[bench])["wall"])
+    # Medians: one lucky run of either program would skew a best-of-N ratio.
+    return statistics.median(wall["wanger"]) / statistics.median(wall["cpp"])
 
 
 def main():
